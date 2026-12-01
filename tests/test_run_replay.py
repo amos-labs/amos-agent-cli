@@ -22,6 +22,77 @@ def tool(name, arguments, identifier="call"):
 
 
 class RunReplayTest(unittest.TestCase):
+    def test_conversation_uses_worker_facts_and_preserves_a_paused_parent(self):
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Finish the preview")
+            session.pending.update(worker_results={"abc123def456": {}}, stop_reason="verification_incomplete")
+            original = deepcopy(session.pending)
+            session.save()
+        facts = [{"id": "abc123def456", "status": "partial", "saved_patch": True,
+                  "checks": [{"output_excerpt": "Ruby 3.4.12 differs from requested 3.4.4"}]}]
+        schemas = []
+        with patch.object(harness.job_handoff, "conversation_context", return_value=facts):
+            output, _, calls = self.run_session("Give me the version I can tell Liz.",
+                tool("reply_to_user", {"message": "The patch is saved. Bundler stopped before RSpec could run."}),
+                extra_args=("--agent", "orchestrator"), schemas=schemas)
+        self.assertEqual(set(schemas[0]), {"use_workspace", "reply_to_user"})
+        self.assertIn("3.4.12", str(calls[0]))
+        self.assertIn("Bundler stopped", output)
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending, original)
+
+    def test_conversation_explains_workspace_handoff_before_investigation(self):
+        note = "The patch is saved. I’ll check which jobs are still active."
+        schemas = []
+        with patch.object(harness.job_handoff, "conversation_context", return_value=[{"status": "partial"}]):
+            output, activity, _ = self.run_session("Check every job in this chat for me.",
+                tool("use_workspace", {"update": note}), tool("job_status", {}),
+                {"content": "There are no active jobs."},
+                extra_args=("--agent", "orchestrator", "--verification", "off"), schemas=schemas)
+        self.assertLess(activity.index(note), activity.index("• job_status"))
+        self.assertNotIn("job_status", schemas[0])
+        self.assertIn("job_status", schemas[1])
+        self.assertIn("no active jobs", output)
+
+    def test_steering_lookup_limit_reports_observed_evidence(self):
+        update = {"attempts": 4}
+        calls = tool("job_status", {"wait_seconds": 30})
+        def lookup(name, arguments):
+            self.assertEqual(arguments["wait_seconds"], 0)
+            return "job is running"
+        result = harness.steering_check.advance(calls, update, lookup, {"job_status"})
+        self.assertIn("job is running", result)
+
+    def test_reopened_conversation_relays_update_and_restores_original_checkpoint(self):
+        identifier = "abcdef123456"
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.repo = str(self.root)
+            session.start(self.root, "Finish the worker's verified patch")
+            session.pending.update(wait_jobs={identifier: ["verification"]}, evidence=["Keep this receipt"])
+            original = deepcopy(session.pending)
+            session.start(self.root, "Tell the worker to include the empty case")
+        with harness.Session.open("default") as reopened:
+            self.assertEqual(reopened.waiting_turns, [original])
+            self.assertNotIn("waiting_turns", reopened.snapshot())
+        with (patch.object(harness.jobs, "owned_job", return_value=self.root) as owned,
+              patch.object(harness.jobs, "steer_job", return_value=1) as steer):
+            _, _, calls = self.run_session("/continue\n/quit",
+                tool("update_job", {"identifier": identifier, "message": "Include the empty case"}),
+                {"content": "I queued the empty-case request."},
+                extra_args=("--agent", "orchestrator", "--verification", "off"))
+        self.assertIn(identifier, str(calls[0]))
+        self.assertIn("Queued guidance 1", str(calls[1]))
+        owned.assert_called_once_with(identifier, "default")
+        steer.assert_called_once_with(self.root, "Include the empty case")
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending, original)
+            self.assertEqual(session.waiting_turns, [])
+            self.assertIn("empty-case request", session.history[-1]["content"])
+
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary)

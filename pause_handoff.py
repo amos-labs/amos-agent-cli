@@ -40,6 +40,7 @@ def pause_handoff(pending, reason="", question=""):
                 lines.append(f"Assigned to {identifier} · " + ", ".join(names))
         lines.append("Next · AMOS will inspect the returned patch and test results, run outstanding checks, "
                      "and handle any requested PR. Worker questions appear in the job status.")
+        lines.append("You can keep chatting here, ask for progress, or send the worker new instructions.")
         if pending.get("stop_detail", "").startswith("/jobs answer "):
             lines.append("Input needed · " + pending["stop_detail"])
         return "\n".join(lines)

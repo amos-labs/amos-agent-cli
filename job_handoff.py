@@ -2,6 +2,8 @@
 
 import json
 import re
+import subprocess
+from time import time
 
 import jobs
 import task_plan
@@ -80,6 +82,45 @@ def states(pending, owner):
 
 def waiting(job):
     return job["status"] in jobs.ACTIVE or job["status"] == "awaiting_answer"
+
+
+def ready_turn(session, owner):
+    if session.mode == "orchestrator" and (session.pending or {}).get("wait_jobs"):
+        for turn in [session.pending, *session.waiting_turns]:
+            entries = states(turn, owner)
+            if entries and not any(waiting(job) for job in entries.values()):
+                return turn
+    return None
+
+
+def conversation_context(session, owner):
+    """Read worker state once at the boundary between chat and task execution."""
+    related = {identifier for turn in session.waiting_turns
+               for key in ("wait_jobs", "worker_results") for identifier in turn.get(key, {})}
+    jobs_in_chat = sorted(jobs.list_jobs(owner), key=lambda job: job["id"] not in related)
+    snapshots = []
+    for job in jobs_in_chat[:5]:
+        row = {key: job[key] for key in ("id", "phase", "status", "progress", "detail", "verdict") if job.get(key)}
+        row["assignment"] = job.get("task", "").split("\n", 1)[0][:240]
+        row["age_seconds"] = max(0, int(time() - job["updated"]))
+        row["checks"] = [{**{k: check.get(k) for k in ("command", "status", "exit_code")},
+                          "output_excerpt": (check.get("output") or "")[:1800]}
+                         for check in job.get("verification", [])[:3]]
+        if question := jobs.pending_question(job):
+            row["pending_question"] = question["text"]
+        patch = jobs.job_directory(job["id"]) / "changes.patch"
+        if patch.is_file():
+            row["saved_patch"] = True
+            try:
+                staged = set(jobs.git(job["repo"], "diff", "--cached", "--name-only", "-z").split("\0"))
+                stats = jobs.git(job["repo"], "apply", "--numstat", "-z", str(patch))
+                paths = [line.split("\t", 2)[2] for line in stats.split("\0") if line.count("\t") >= 2]
+                row["patch_paths"] = paths[:12]
+                row["staged_patch_paths"] = [path for path in paths if path in staged][:12]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        snapshots.append(row)
+    return snapshots
 
 
 def notice(entries):

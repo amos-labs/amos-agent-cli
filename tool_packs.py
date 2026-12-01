@@ -8,6 +8,7 @@ PACK_TOOLS = {
         "delegate_agent",
         "start_job",
         "job_status",
+        "update_job",
         "start_team",
         "team_status",
         "set_task_plan",

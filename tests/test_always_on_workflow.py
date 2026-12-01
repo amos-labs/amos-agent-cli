@@ -73,8 +73,17 @@ class AlwaysOnWorkflowTest(unittest.TestCase):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 messages = request["messages"]
                 tools = [t["function"]["name"] for t in request["tools"]]
-                if "start_job" in tools:
-                    if "Returned coding work" not in str(messages):
+                if "use_workspace" in tools or "start_job" in tools:
+                    latest = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+                    if "where is the coding job" in latest and '"assignment"' in latest:
+                        reply = {"content": "The worker is still editing."}
+                    elif "What should we call the demo?" in latest:
+                        reply = {"content": "Call it Springboard."}
+                    elif "Remind me of that name" in latest and any(
+                        m["role"] == "assistant" and "Springboard" in str(m["content"]) for m in messages
+                    ):
+                        reply = {"content": "We chose Springboard."}
+                    elif "Returned coding work" not in str(messages):
                         reply = self.call("start_job", agent="coding", project=".", edit=True,
                                           task="Change items to rows in contract.py.",
                                           verification_commands=["grep -q rows contract.py"])
@@ -91,7 +100,7 @@ class AlwaysOnWorkflowTest(unittest.TestCase):
                 elif any(m["role"] == "tool" and "Edited " in str(m["content"]) for m in messages):
                     reply = {"content": "Changed contract.py."}
                 else:
-                    release.wait(10)
+                    release.wait(30)
                     reply = self.call("apply_edit", path="contract.py", old="'items':", new="'rows':")
                 data = json.dumps({"choices": [{"message": reply}]}).encode()
                 self.send_response(200)
@@ -121,6 +130,18 @@ class AlwaysOnWorkflowTest(unittest.TestCase):
                     send("-l", "Delegate and integrate the contract edit.")
                     send("Enter")
                     wait_for(lambda: b"Waiting for coding job" in screen())
+                    send("-l", "ok....where is the coding job at at this point?")
+                    send("Enter")
+                    try:
+                        wait_for(lambda: b"The worker is still editing." in screen())
+                    except AssertionError as error:
+                        self.fail(f"{error}\n{screen().decode(errors='replace')}")
+                    send("-l", "What should we call the demo?")
+                    send("Enter")
+                    wait_for(lambda: b"Call it Springboard." in screen())
+                    send("-l", "Remind me of that name")
+                    send("Enter")
+                    wait_for(lambda: b"We chose Springboard." in screen())
                     send("-l", "draft")
                     wait_for(lambda: b"draft" in screen())
                     release.set()

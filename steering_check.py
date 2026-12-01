@@ -59,6 +59,10 @@ def advance(reply, update, lookup, allowed):
     else:
         observations.append("A fresh source lookup is required for a factual answer.")
     if update["attempts"] >= 4:
+        if update.get("verified"):
+            last_read = next(row for row in reversed(observations)
+                             if row.partition(":")[0] in SOURCES - {"mcp_find", "mcp_schema"})
+            return "Latest source observation:\n" + last_read
         last = next((row for row in reversed(observations) if row.startswith("Lookup failed:")), "")
-        return ("I couldn't verify the disputed claim. " + last).strip()
+        return ("I couldn't verify an answer to your update. " + last).strip()
     return None

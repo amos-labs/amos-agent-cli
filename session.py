@@ -90,6 +90,7 @@ class Session:
         self.projects = {}
         self.workspaces = {}
         self.checkpoints = {}
+        self.waiting_turns = []
         self.agent_models = {}
         self.base_model = None
         self.thinking_effort = None
@@ -120,6 +121,7 @@ class Session:
             self.next_prompt_id = data.get("next_prompt_id", 1)
             self.last_agent = data.get("last_agent")
             self.checkpoints = data.get("checkpoints", {self.mode: data["pending"]})
+            self.waiting_turns = data.get("waiting_turns", [])
             for pending in self.checkpoints.values():
                 if pending and not pending.get("turn_id"):
                     index = pending_index(self.history, pending)
@@ -190,7 +192,8 @@ class Session:
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
         try:
             write_private_json(self.path, {**self.snapshot(), "queued_prompts": self.queued_prompts,
-                                           "next_prompt_id": self.next_prompt_id})
+                                           "next_prompt_id": self.next_prompt_id,
+                                           "waiting_turns": self.waiting_turns})
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         if index_history and self.path.parent == state_directory() / "sessions":
@@ -267,13 +270,25 @@ class Session:
             raise
         return text
 
-    def start(self, repo, task, *, plan=None, planned=False):
+    def start(self, repo, task, *, plan=None, planned=False, conversation=False):
+        previous = self.pending
+        park = self.mode == "orchestrator" and previous and (conversation or previous.get("wait_jobs") or previous.get("worker_results"))
+        if park:
+            self.waiting_turns.append(previous)
         self.pending = {"turn_id": uuid4().hex, "repo": str(repo), "task": task, "evidence": [], "inflight": None}
+        if conversation:
+            self.pending["conversation"] = True
         if planned:
             self.pending["plan_required"] = True
         if plan is not None:
             self.pending["plan"] = plan
-        self.save()
+        try:
+            self.save()
+        except OSError:
+            self.pending = previous
+            if park:
+                self.waiting_turns.pop()
+            raise
 
     def checkpoint(self, evidence, inflight=None):
         self.pending["evidence"] = [entry[:1000] for entry in evidence[-10:]]
