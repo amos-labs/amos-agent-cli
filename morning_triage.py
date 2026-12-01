@@ -453,7 +453,7 @@ def format_morning_triage_brief(brain, sync_result, *, now=None):
 
 def _today_triage_dag_exists(dags, title):
     for dag in dags.list_dags(limit=25):
-        if dag.get("title") == title:
+        if dag.get("title") == title and dag.get("status") not in {"failed", "cancelled"}:
             return dag["id"]
     return None
 

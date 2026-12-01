@@ -2636,7 +2636,8 @@ def execute_job_stage(directory, job, control_directory, control_job):
     desktop_handoff = job.get("desktop_handoff", False) and agent_kind(job["agent"], session) == "omarchy"
     args = argparse.Namespace(
         agent=job["agent"], task=session.pending["task"] if session.pending else job["task"], repo=repo, provider=job["provider"],
-        model=job["model"], background=True, background_edit=editing, mail=False, private=False,
+        model=job["model"], session=job.get("owner") or ("job-" + job["id"]), profiles=profile_path,
+        background=True, background_edit=editing, mail=False, private=False,
         review_patch=job.get("review_patch"), review_source_repo=job.get("review_source_repo"),
         check=job["checks"] if editing else [],
         worker_base=job.get("base"), strict_review=job.get("strict_review", False),
