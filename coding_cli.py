@@ -1,0 +1,237 @@
+"""Machine-readable local coding jobs; submission never contacts a model or service."""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+import jobs
+import model_router
+import worker_questions
+from coding_verification import LEVELS as VERIFICATION_LEVELS
+from services import EFFORT_LEVELS, thinking_settings
+from session import Session
+
+HERE = Path(__file__).resolve().parent
+PROVIDERS = ("amos-local", "amos-qwen", "gemini", "openai", "anthropic")
+OWNER = "coding-cli"
+MAX_PATCH_BYTES = 2 * 1024 * 1024
+
+
+def add_step_limit(parser):
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--max-turns", type=int, choices=range(1, 1001), metavar="1-1000", default=180,
+                        help="Maximum model steps per attempt (default 180).")
+    limits.add_argument("--no-max-turns", dest="max_turns", action="store_const", const=0,
+                        help="Run without a model-step or cumulative tool-call cap.")
+
+
+def require_search_tool():
+    if shutil.which("rg") is None:
+        raise ValueError("Coding jobs require ripgrep (rg). Install it with `brew install ripgrep` "
+                         "on macOS, or your Linux package manager, then start the job again.")
+
+
+def _git(repo, *args):
+    result = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "--no-optional-locks", "-C", str(repo), *args],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode:
+        raise ValueError("Choose an existing Git checkout with a committed HEAD.")
+    return result.stdout.strip()
+
+
+def start(args):
+    repo = Path(args.repo).expanduser()
+    if not repo.is_absolute() or not repo.is_dir():
+        raise ValueError("--repo must be an existing absolute directory.")
+    if not 1 <= len(args.task.strip()) <= jobs.MAX_BRIEF:
+        raise ValueError(f"Provide a task of 1–{jobs.MAX_BRIEF} characters.")
+    if len(args.check) > 10 or any(not command.strip() or len(command.encode("utf-8")) > 1024 for command in args.check):
+        raise ValueError("Provide at most ten nonempty approved checks, up to 1024 UTF-8 bytes each.")
+    for command in args.check:
+        if not shlex.split(command):
+            raise ValueError("An approved check must contain a command.")
+    acceptance = jobs.acceptance_checks(
+        [{"outcome": name, "command": cmd} for name, cmd in getattr(args, "acceptance", [])], args.check)
+    checks = list(dict.fromkeys(row["command"] for row in acceptance))
+    require_search_tool()
+    repo = Path(_git(repo, "rev-parse", "--show-toplevel")).resolve()
+    base = _git(repo, "rev-parse", "--verify", "HEAD")
+    config_path = HERE / "providers.json"
+    config = model_router.load_providers_config(config_path)
+    profile = config.get("profiles", {}).get(args.provider)
+    model = (getattr(args, "model", None) or (profile or {}).get("model") or "").strip()
+    if not profile or not model:
+        raise ValueError("Choose a configured coding provider and supply --model if it has no default.")
+    # Only explicit per-job overrides may send a CLI planning or review stage to another provider.
+    effort = getattr(args, "effort", None)
+    if effort and not thinking_settings(profile, model).get("thinking_budgets"):
+        raise ValueError("This provider has no configured effort levels.")
+    workflow_models = {"coding": [args.provider, model], "reviewer": [args.provider, model]}
+    if getattr(args, "plan", False):
+        workflow_models["planner"] = [args.provider, model]
+    for role in ("planner", "reviewer"):
+        choice = getattr(args, f"{role}_model", None)
+        if choice:
+            role_provider, role_model = choice
+            if role_provider not in config["profiles"] or not role_model.strip():
+                raise ValueError(f"Choose a configured provider and a model ID for the {role}.")
+            workflow_models[role] = [role_provider, role_model.strip()]
+    session = Session(HERE / "unused-coding-session.json", load=False)
+    session.mode = "coding"
+    session.repo = str(repo)
+    session.base_model = [args.provider, model]
+    from coding_sync import review_metadata
+    job = jobs.create_job(
+        HERE / "harness.py", OWNER, session.snapshot(), coding_cli=True, effort=effort,
+        verification_level=getattr(args, "verification", None),
+        title=args.task.strip().splitlines()[0][:120], agent="coding", task=args.task.strip(),
+        repo=str(repo), provider=args.provider, model=model, profiles=str(config_path),
+        github=None, web=False, mcp=[], max_turns=getattr(args, "max_turns", 180), keep_awake=True,
+        base=base, checks=checks, acceptance=acceptance, review_patch=None, worktree_bash=getattr(args, "bash", True),
+        workflow_models=workflow_models,
+        review_sync=review_metadata(args.share_patch),
+    )
+    return jobs.receipt(job)
+
+
+def retry(directory):
+    """A retry is a new review, preserving the original pinned base and result."""
+    previous = jobs.inspect_job(directory)
+    if previous["status"] in jobs.ACTIVE:
+        raise ValueError("This coding job is still active.")
+    require_search_tool()
+    from coding_sync import retry_metadata
+    fields = {key: previous[key] for key in (
+        "coding_cli", "title", "agent", "task", "repo", "provider", "model", "profiles",
+        "github", "web", "mcp", "max_turns", "keep_awake", "base", "checks", "review_patch",
+        "workflow_models",
+    )}
+    fields["acceptance"] = previous.get("acceptance", jobs.acceptance_checks(None, previous["checks"]))
+    fields["task"] += "".join("\n\nUser update\n" + text for text in jobs.guidance(directory))
+    fields["retry_of"] = previous["id"]
+    fields["worktree_bash"] = previous.get("worktree_bash", True)
+    if "verification_level" in previous:
+        fields["verification_level"] = previous["verification_level"]
+    if "effort" in previous:
+        fields["effort"] = previous["effort"]
+    fields["review_sync"] = retry_metadata(directory, previous)
+    snapshot = json.loads((Path(directory) / "session.json").read_text())
+    snapshot.update(history=[], pending=None, checkpoints={}, plan=None)
+    job = jobs.create_job(HERE / "harness.py", OWNER, snapshot, **fields)
+    return {**jobs.receipt(job), "retry_of": previous["id"]}
+
+
+def _directory(identifier):
+    directory = jobs.job_directory(identifier)
+    if not jobs.read_job(directory).get("coding_cli"):
+        raise ValueError("Coding job was not found.")
+    return directory
+
+
+def local_review(directory):
+    """Return a bounded local view. Cloud sync decides separately what to share."""
+    directory = Path(directory)
+    job = jobs.inspect_job(directory)
+    summary = job.get("result") or job.get("detail") or job.get("progress") or ""
+    patch = None
+    patch_path = directory / "changes.patch"
+    if patch_path.is_file() and not patch_path.is_symlink():
+        with patch_path.open("rb") as source:
+            data = source.read(MAX_PATCH_BYTES + 1)
+        if len(data) <= MAX_PATCH_BYTES:
+            patch = data.decode("utf-8", errors="replace") or None
+        else:
+            summary += "\nPatch exceeds the desktop preview limit; inspect changes.patch in the local job directory."
+    result = {
+        "id": job["id"], "provider": job["provider"],
+        "title": (job.get("title") or job.get("task") or "Coding review").splitlines()[0][:120],
+        "status": job["status"], "summary": summary[:32000],
+        "checks": [{"command": check["command"], "status": check["status"]}
+                   for check in job.get("verification", [])],
+        "patch": patch,
+    }
+    if job.get("patch_sha256"):
+        result.update(base=job["base"], patch_sha256=job["patch_sha256"],
+                      acceptance=job.get("verification", []), verdict=job.get("verdict"))
+    if job.get("progress"):
+        result["progress"] = job["progress"][:500]
+    return result
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["sync"]:
+        from coding_sync import sync_command
+        return sync_command(argv[1:])
+    parser = argparse.ArgumentParser(prog="agent coding")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("inbox", help="List outstanding worker questions and recent human answers.")
+    answer = commands.add_parser("answer", help="Read the worker question answer from standard input.")
+    for field in ("owner", "job", "question"):
+        answer.add_argument("--" + field, required=True)
+    create = commands.add_parser("start")
+    create.add_argument("--repo", required=True)
+    create.add_argument("--provider", choices=PROVIDERS, required=True)
+    create.add_argument("--model", help="Coding model ID for the selected provider.")
+    create.add_argument("--task", required=True)
+    create.add_argument("--verification", choices=VERIFICATION_LEVELS, help="Override coding verification effort")
+    create.add_argument("--effort", choices=EFFORT_LEVELS, help="Reasoning effort for every supported stage")
+    create.add_argument("--share-patch", action="store_true")
+    create.add_argument("--plan", action="store_true", help="Run a separate planner before coding.")
+    create.add_argument("--planner-model", nargs=2, metavar=("PROFILE", "MODEL"),
+                        help="Run the planning stage with this provider and model.")
+    create.add_argument("--reviewer-model", nargs=2, metavar=("PROFILE", "MODEL"),
+                        help="Review the worker patch with this provider and model.")
+    create.add_argument("--acceptance", action="append", nargs=2, default=[], metavar=("OUTCOME", "COMMAND"),
+                        help="Verify a requirement with this command in the edited checkout.")
+    create.add_argument("--check", action="append", default=[])
+    create.add_argument("--bash", action=argparse.BooleanOptionalAction, default=True, help="Enable the worktree coding shell.")
+    add_step_limit(create)
+    for name in ("show", "retry", "cancel", "steer"):
+        sub = commands.add_parser(name)
+        sub.add_argument("id")
+        if name == "steer":
+            sub.add_argument("message")
+    # Actual sync arguments belong to coding_sync's parser, dispatched above.
+    commands.add_parser("sync", help="Connect and deliver saved reviews; use coding sync --help")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "inbox":
+            result = worker_questions.inbox()
+        elif args.command == "answer":
+            result = worker_questions.submit(args.owner, args.job, args.question, sys.stdin.read(4001))
+        elif args.command == "start":
+            sys.path.append(str(HERE / ".deps"))
+            missing = [name for name in ("prompt_toolkit", "yaml") if importlib.util.find_spec(name) is None]
+            if missing:
+                raise ValueError("Install the harness dependencies before starting a coding job: "
+                                 "uv pip install --python .venv/bin/python -r requirements.txt")
+            result = start(args)
+        else:
+            directory = _directory(args.id)
+            if args.command == "retry":
+                result = retry(directory)
+            elif args.command == "steer":
+                result = {"id": args.id, "guidance": jobs.steer_job(directory, args.message)}
+            elif args.command == "cancel":
+                job = jobs.cancel_job(directory)
+                result = {"id": job["id"], "status": job["status"]}
+            else:
+                result = local_review(directory)
+                from coding_sync import review_state
+                result["review_state"] = review_state(directory, jobs.read_job(directory))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"error": str(error)[:500]}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

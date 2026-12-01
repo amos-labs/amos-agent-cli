@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+script_path=$0
+links=0
+while [ -L "$script_path" ]; do
+  links=$((links + 1))
+  [ "$links" -le 16 ] || { echo "Agent launcher has a symlink loop." >&2; exit 1; }
+  script_dir=$(CDPATH= cd -P "$(dirname "$script_path")" && pwd)
+  link_target=$(readlink "$script_path")
+  case "$link_target" in
+    /*) script_path=$link_target ;;
+    *) script_path=$script_dir/$link_target ;;
+  esac
+done
+project_dir=$(CDPATH= cd -P "$(dirname "$script_path")" && pwd)
+entry=$project_dir/harness.py
+if [ "${1-}" = coding ]; then
+  shift
+  entry=$project_dir/coding_cli.py
+  # Finder does not load shell startup files. Preserve caller precedence, then
+  # discover installed Mac tools without depending on another app's private bin.
+  if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+    PATH=${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
+    for tool_dir in /opt/homebrew/bin /usr/local/bin "$project_dir/.venv/bin"; do
+      [ -d "$tool_dir" ] || continue
+      case ":$PATH:" in
+        *":$tool_dir:"*) ;;
+        *) PATH=$PATH:$tool_dir ;;
+      esac
+    done
+    export PATH
+  fi
+fi
+if [ -x "$project_dir/.venv/bin/python" ]; then
+  exec "$project_dir/.venv/bin/python" "$entry" "$@"
+fi
+if [ "$entry" = "$project_dir/coding_cli.py" ]; then
+  echo "Install coding dependencies once in $project_dir: uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt. Coding launch never downloads dependencies." >&2
+  exit 1
+fi
+# Preserve the existing bootstrap for legacy interactive users only.
+exec uv run --no-project --python 3.12 --with-requirements "$project_dir/requirements.txt" python "$entry" "$@"

@@ -1,0 +1,490 @@
+"""Persistent job state and detached worker lifecycle."""
+from contextlib import ExitStack, contextmanager
+import hashlib
+import shlex
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from time import monotonic, sleep, time
+from uuid import uuid4
+
+import coding_checks
+from turn_input import SteeringRequested
+from session import state_directory, write_private_json
+
+ACTIVE = {"queued", "waiting_dependencies", "running", "cancel_requested"}
+
+
+class WaitingForAnswer(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+def job_directory(identifier):
+    if not re.fullmatch(r"[0-9a-f]{12}", identifier):
+        raise ValueError("Use a job ID from /jobs.")
+    return state_directory() / "jobs" / identifier
+
+
+def read_job(directory):
+    try:
+        return json.loads((directory / "job.json").read_text())
+    except FileNotFoundError:
+        raise ValueError("Job was not found.") from None
+
+
+def save_job(directory, job, **fields):
+    job.update(fields, updated=time())
+    write_private_json(directory / "job.json", job)
+
+
+def notify_review_sync(job):
+    """Scheduling sync must never make local work depend on network/auth state."""
+    if not job.get("review_sync", {}).get("enabled"):
+        return
+    try:
+        from coding_sync import maybe_start_sync
+        maybe_start_sync()
+    except Exception:
+        pass
+
+
+def inspect_job(directory):
+    job = read_job(directory)
+    if job["status"] in ACTIVE:
+        with (directory / "worker.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if (directory / "cancel").exists():
+                    job["status"] = "cancel_requested"
+            else:
+                job = read_job(directory)
+                if job["status"] in ACTIVE:
+                    save_job(directory, job, status="interrupted", detail="Worker exited unexpectedly.")
+                    notify_review_sync(job)
+    return job
+
+
+def owned_job(identifier, owner):
+    directory = job_directory(identifier)
+    if read_job(directory)["owner"] != owner:
+        raise ValueError("Job was not found in this session.")
+    return directory
+
+
+def list_jobs(owner):
+    root = state_directory() / "jobs"
+    jobs = []
+    for path in root.glob("*/job.json"):
+        job = read_job(path.parent)
+        if job["owner"] == owner:
+            jobs.append(inspect_job(path.parent))
+    return sorted(jobs, key=lambda job: job["updated"], reverse=True)
+
+
+def launch(directory, entry_point, *, resume=False, answer=None, answer_from=None, revision=None, automatic_recovery=False):
+    with (directory / "worker.lock").open("a") as lock:
+        deadline = monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                previous = read_job(directory)["status"]
+                handing_off = (answer is not None and previous == "awaiting_answer"
+                               or revision is not None and previous == "completed")
+                if not handing_off or monotonic() >= deadline:
+                    raise ValueError("This job still has a live worker.") from None
+                sleep(.025)
+        job = read_job(directory)
+        if job.get("assignment") and (directory.parent.parent / "teams" / job["assignment"] / "cancel").exists():
+            raise ValueError("The assignment was cancelled.")
+        if resume and job.get("coding_cli"):
+            raise ValueError("Coding review results are immutable. Use agent coding retry ID to create a new review.")
+        if automatic_recovery:
+            if not resume or job["status"] != "interrupted" or job.get("automatic_restarts", 0) >= 1:
+                raise ValueError("Automatic recovery already attempted or work has resumed.")
+            job["automatic_restarts"] = 1
+        if revision is not None:
+            if (not job.get("assignment") or job.get("coding_cli") or job.get("revision")
+                    or job["status"] != "completed" or not job.get("base")):
+                raise ValueError("Only a completed team edit can receive its first integration correction.")
+            initial = directory / "initial.patch"
+            shutil.copyfile(directory / "changes.patch", initial.with_suffix(".partial"))
+            initial.with_suffix(".partial").replace(initial)
+            job.update(revision=1, previous_result=job.get("result"), task=job["task"] + "\n\n" + revision)
+        if answer is not None:
+            question_id, text = answer
+            question = pending_question(job)
+            if job["status"] != "awaiting_answer" or not question or question["id"] != question_id:
+                raise ValueError("That question is no longer pending. Check /jobs ID.")
+            if not text.strip() or len(text) > 4000:
+                raise ValueError("Supply an answer of 1–4000 characters.")
+            question.update(answer=text.strip(), source="user", answered_at=time())
+            if answer_from:
+                question["shared_from"] = answer_from
+            job["answer_launch_pending"] = question_id
+        elif resume and job["status"] not in {"interrupted", "partial", "blocked", "cancelled", "awaiting_approval"}:
+            raise ValueError("This job has no stopped work to resume.")
+        (directory / "cancel").unlink(missing_ok=True)
+        (directory / "finishing").unlink(missing_ok=True)
+        save_job(directory, job, status="queued", detail="", progress="", resume=resume)
+        try:
+            with (directory / "worker.log").open("ab") as output:
+                subprocess.Popen(
+                    [sys.executable, str(entry_point), "--job-worker", job["id"], str(lock.fileno())],
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
+        except OSError:
+            save_job(directory, job, status="blocked", detail="Could not start the background worker.")
+            raise
+    return job
+
+
+def pending_question(job):
+    return next((q for q in reversed(job.get("questions", [])) if "answer" not in q), None)
+
+
+def access_mode(job):
+    if job.get("base"):
+        return "edit-worktree"
+    if job.get("desktop_handoff") and job.get("apply_changes"):
+        return "desktop-apply"
+    return "inspect"
+
+
+MAX_BRIEF = 64000
+
+
+def editing_shell(job):
+    return bool(job.get("base") and job.get("worktree_bash", True) and coding_checks.shell_available())
+
+
+def receipt(job):
+    info = {"id": job["id"], "agent": job["agent"], "status": job["status"],
+            "repo": job["repo"], "access_mode": access_mode(job), "base": job.get("base"),
+            "depends_on": job.get("depends_on", [])}
+    if job.get("base"):
+        info.update(bash=editing_shell(job), checks=job.get("checks", []), deliverable="local patch",
+                    publication_owner="orchestrator")
+    return info
+
+
+def referenced_review_job(brief, known=()):
+    ids = set(re.findall(r"\b[0-9a-f]{12}\b", brief)).intersection(known)
+    ids.update(re.findall(r"\bjobs?[\s:/#]+([0-9a-f]{12})\b", brief, re.I))
+    if len(ids) > 1:
+        raise ValueError("Choose one referenced patch using review_job.")
+    return next(iter(ids), "").lower()
+
+
+def review_target(identifier, owner):
+    directory = owned_job(identifier, owner)
+    job = inspect_job(directory)
+    patch = directory / "changes.patch"
+    tree = directory / "worktree"
+    if (job["status"] in ACTIVE | {"created", "awaiting_answer"} or not job.get("base") or tree.is_symlink() or not tree.is_dir()
+            or patch.is_symlink() or not patch.is_file() or not patch.stat().st_size):
+        raise ValueError("Choose a finished editing job with a saved patch and worktree.")
+    if job.get("patch_sha256") and patch_digest(patch.read_bytes()) != job["patch_sha256"]:
+        raise ValueError("The saved patch has changed since verification.")
+    return job, tree, patch
+
+
+def create_job(entry_point, owner, snapshot, *, identifier=None, **fields):
+    identifier = identifier or uuid4().hex[:12]
+    directory = job_directory(identifier)
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    job = {"id": identifier, "owner": owner, "status": "created", **fields}
+    job["access_mode"] = access_mode(job)
+    # Publish the session and job together. A restarted supervisor can identify
+    # a fully created child even if the original process died before launch.
+    with tempfile.TemporaryDirectory(dir=directory.parent.parent, prefix=".job-") as temp:
+        staged = Path(temp) / "job"
+        staged.mkdir(mode=0o700)
+        write_private_json(staged / "session.json", snapshot)
+        save_job(staged, job)
+        staged.rename(directory)
+    try:
+        return launch(directory, entry_point)
+    finally:
+        notify_review_sync(job)
+
+
+@contextmanager
+def control_lock(directory):
+    with (directory / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def guidance(directory):
+    path = directory / "guidance.json"
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def steer_job(directory, message):
+    if not isinstance(message, str) or not 1 <= len(message.strip()) <= 4000:
+        raise ValueError("Provide a correction of 1–4000 characters.")
+    with control_lock(directory):
+        job = inspect_job(directory)
+        if job["status"] not in {"queued", "running"} or (directory / "finishing").exists():
+            raise ValueError("This job is no longer accepting guidance.")
+        updates = guidance(directory)
+        updates.append(message.strip())
+        write_private_json(directory / "guidance.json", updates)
+        return len(updates)
+
+
+class WorkerControls:
+    def __init__(self, directory, session):
+        self.directory = directory
+        self.session = session
+
+    def check(self, *, can_steer=True):
+        check_cancel(self.directory)
+        pending = self.session.pending
+        if can_steer and pending is not None:
+            if len(guidance(self.directory)) > pending.get("guidance_count", 0):
+                raise SteeringRequested()
+
+    def take_updates(self):
+        updates = guidance(self.directory)
+        pending = self.session.pending
+        cursor = pending.get("guidance_count", 0)
+        # steer_task saves the cursor and the revised objective together.
+        pending["guidance_count"] = len(updates)
+        return updates[cursor:]
+
+    def finish(self):
+        with control_lock(self.directory):
+            self.check()
+            (self.directory / "finishing").touch(mode=0o600)
+
+
+def cancel_job(directory):
+    # A waiting worker has released its lock. Serialize cancellation with answer-and-launch.
+    with (directory / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            job = read_job(directory)
+            if job["status"] == "awaiting_answer":
+                save_job(directory, job, status="cancelled", detail="Cancelled while waiting for an answer.")
+                return job
+    with control_lock(directory):
+        job = inspect_job(directory)
+        if job["status"] == "awaiting_answer":
+            # The outgoing worker can still hold its inherited lock during teardown.
+            (directory / "cancel").touch(mode=0o600)
+            save_job(directory, job, status="cancelled", detail="Cancelled while waiting for an answer.")
+        elif job["status"] in ACTIVE:
+            (directory / "cancel").touch(mode=0o600)
+            job["status"] = "cancel_requested"
+        return job
+
+
+def wait_job(directory, seconds):
+    if type(seconds) is not int or not 0 <= seconds <= 30:
+        raise ValueError("Choose a wait of 0–30 seconds.")
+    deadline = monotonic() + seconds
+    while True:
+        job = inspect_job(directory)
+        remaining = deadline - monotonic()
+        if job["status"] not in ACTIVE or remaining <= 0:
+            return job
+        sleep(min(remaining, 0.25))
+
+
+def check_cancel(directory):
+    if (directory / "cancel").exists():
+        raise Cancelled()
+
+
+def git(repo, *arguments, binary=False):
+    result = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *arguments],
+        capture_output=True, timeout=120,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip()
+                         or "Git could not complete the worktree operation.")
+    return result.stdout if binary else result.stdout.decode(errors="surrogateescape")
+
+
+def head_reference(repo):
+    # Git resolves linked worktrees and packed refs without exposing files from its private directory.
+    try:
+        ref = git(repo, "symbolic-ref", "--quiet", "HEAD").strip()
+    except ValueError:
+        return git(repo, "rev-parse", "--verify", "HEAD").strip()
+    return "ref: " + ref
+
+
+def edit_worktree(directory, job):
+    repo = directory / "worktree"
+    if not repo.exists():
+        git(job["repo"], "worktree", "add", "--detach", str(repo), job["base"])
+    if git(repo, "rev-parse", "HEAD").strip() != job["base"]:
+        raise ValueError("The job worktree's HEAD no longer matches the saved base.")
+    return repo
+
+
+def worktree_patch(repo):
+    names = git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+    if new_files := [name for name in names if name]:
+        git(repo, "--literal-pathspecs", "add", "-N", "--", *new_files)
+    return git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", "--", binary=True)
+
+
+def patch_digest(patch):
+    return hashlib.sha256(patch).hexdigest()
+
+
+def acceptance_checks(criteria, checks):
+    if criteria is None:
+        criteria = []
+    if not isinstance(criteria, list) or len(criteria) > 16:
+        raise ValueError("Provide up to sixteen acceptance checks.")
+    result = []
+    for entry in criteria:
+        if not isinstance(entry, dict) or set(entry) != {"outcome", "command"}:
+            raise ValueError("Each acceptance check needs an outcome and command.")
+        name, command = entry["outcome"], entry["command"]
+        if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 160
+                or not isinstance(command, str) or len(command) > 2000 or not shlex.split(command)):
+            raise ValueError("Use a short outcome name and a nonempty verification command.")
+        result.append({"outcome": name.strip(), "command": command})
+    covered = {entry["command"] for entry in result}
+    for command in dict.fromkeys(checks):
+        if command not in covered:
+            result.append({"outcome": f"Check {len(result) + 1}", "command": command})
+    return result
+
+
+def edit_patch(directory, repo):
+    patch = worktree_patch(repo)
+    destination = directory / "changes.patch"
+    temporary = directory / "changes.patch.tmp"
+    temporary.write_bytes(patch)
+    temporary.replace(destination)
+    return patch
+
+
+def dependency_ids(owner, after):
+    if not isinstance(after, str):
+        raise ValueError("Use a comma-separated list of prerequisite job IDs.")
+    if not after:
+        return []
+    ids = list(dict.fromkeys(part.strip() for part in after.split(",")))
+    if len(ids) > 16:
+        raise ValueError("Use at most 16 direct prerequisites per job.")
+    for identifier in ids:
+        owned_job(identifier, owner)
+    return ids
+
+
+def wait_for_dependencies(directory, job):
+    outstanding = list(job.get("depends_on", []))
+    while outstanding:
+        check_cancel(directory)
+        pending = []
+        for identifier in outstanding:
+            prior = inspect_job(owned_job(identifier, job["owner"]))
+            if prior["status"] == "completed":
+                continue
+            if prior["status"] not in ACTIVE | {"awaiting_answer", "awaiting_approval"}:
+                raise ValueError(f"Prerequisite {identifier} is {prior['status']}. Resolve it before resuming.")
+            pending.append(identifier)
+        if pending:
+            progress = "Waiting for " + ", ".join(pending)
+            if progress != job.get("progress"):
+                save_job(directory, job, status="waiting_dependencies", progress=progress)
+            sleep(.5)
+        outstanding = pending
+
+
+@contextmanager
+def execution_slot(directory, job):
+    # The shared/exclusive gate also coordinates with older, single-worker harnesses.
+    with ExitStack() as locks:
+        if job.get("assignment") and job.get("team_workers") == 1:
+            local = locks.enter_context((directory.parent.parent / "teams" / job["assignment"] / "capacity.lock").open("a"))
+            while True:
+                check_cancel(directory)
+                try:
+                    fcntl.flock(local, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    sleep(.2)
+        gate = locks.enter_context((directory.parent / "queue.lock").open("a"))
+        if not job.get("assignment"):
+            while True:
+                check_cancel(directory)
+                try:
+                    fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    sleep(.2)
+            yield
+            return
+        while True:
+            check_cancel(directory)
+            try:
+                fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                sleep(.2)
+        while True:
+            check_cancel(directory)
+            for index in range(2):
+                with (directory.parent / f"worker-{index}.lock").open("a") as slot:
+                    try:
+                        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    yield
+                    return
+            sleep(.2)
+
+
+def run_worker(directory, lock_fd, execute):
+    with os.fdopen(lock_fd, "a"):
+        job = read_job(directory)
+        if job.pop("answer_launch_pending", None):
+            save_job(directory, job)
+        try:
+            wait_for_dependencies(directory, job)
+            with execution_slot(directory, job):
+                check_cancel(directory)
+                save_job(directory, job, status="running", worker_pid=os.getpid(), attempts=job.get("attempts", 0) + 1)
+                result = execute(directory, job)
+                with control_lock(directory):
+                    check_cancel(directory)
+                    save_job(directory, job, **result)
+        except WaitingForAnswer:
+            with control_lock(directory):
+                if (directory / "cancel").exists():
+                    save_job(directory, job, status="cancelled", detail="Cancelled while asking a question.")
+                else:
+                    save_job(directory, job, status="awaiting_answer", detail="Worker waiting for your answer.")
+        except Cancelled:
+            save_job(directory, job, status="cancelled", detail="Stopped at a safe boundary.")
+        except Exception as error:
+            save_job(directory, job, status="blocked", detail=str(error)[:500])
+            raise
+        finally:
+            notify_review_sync(job)

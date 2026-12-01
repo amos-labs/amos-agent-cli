@@ -1,0 +1,200 @@
+{
+  "agents": {
+    "orchestrator": {"skills": ["quote-pdf"]}
+  },
+  "base_model": {
+    "provider": "amos-local"
+  },
+  "tool_packs": {
+    "mode": "auto"
+  },
+  "routing": {
+    "offline_mode": false,
+    "roles": {
+      "orchestrator": [
+        {"provider": "amos-local", "model": "qwen3.8-27b-128k"},
+        {"provider": "amos-local", "model": "qwen3.8-27b"},
+        {"provider": "amos-qwen", "model": "auto"},
+        {"provider": "local", "model": "qwen3.8-35b-a3b-distill"}
+      ],
+      "planner": [
+        {"provider": "amos-local", "model": "qwen3.8-27b-128k"},
+        {"provider": "amos-qwen", "model": "auto"},
+        {"provider": "local", "model": "qwen3.8-35b-a3b-distill"}
+      ],
+      "coding": [
+        {"provider": "amos-local", "model": "qwen3.8-27b-128k"},
+        {"provider": "amos-local", "model": "qwen3.8-27b"},
+        {"provider": "amos-qwen", "model": "auto"},
+        {"provider": "local", "model": "qwen3.8-35b-a3b-distill"}
+      ],
+      "reviewer": [
+        {"provider": "amos-local", "model": "qwen3.8-27b-128k"},
+        {"provider": "amos-qwen", "model": "auto"},
+        {"provider": "local", "model": "qwen3.8-35b-a3b-distill"}
+      ],
+      "worker_parallel": [
+        {"provider": "amos-qwen", "model": "auto"},
+        {"provider": "amos-local", "model": "qwen3.8-27b"},
+        {"provider": "amos-local", "model": "qwen3.8-27b-128k"},
+        {"provider": "local", "model": "qwen3.8-35b-a3b-distill"}
+      ]
+    }
+  },
+  "profiles": {
+    "amos-local": {
+      "url": "https://amos.your-tailnet.ts.net/v1",
+      "self_hosted": true,
+      "model": "qwen3.8-27b-128k",
+      "models": [
+        {"id": "qwen3.8-27b-128k", "label": "Qwen 3.8 27B (128K, single slot)", "supports_thinking_toggle": true,
+         "max_slots": 1,
+         "thinking_budgets": {"low": 1024, "medium": 4096, "high": 12288},
+         "history_chars": 260000,
+         "long_reply_tokens": 16384,
+         "thinking_timeout_seconds": 300},
+        {"id": "qwen3.8-27b", "label": "Qwen 3.8 27B (32K, two slots)", "supports_thinking_toggle": true,
+         "max_slots": 2,
+         "thinking_budgets": {"low": 1024, "medium": 4096, "high": 12288},
+         "long_reply_tokens": 16384,
+         "thinking_timeout_seconds": 300},
+        {"id": "inkling-2-mini", "label": "Inkling 2 Mini (AMOS RTX 5090)", "vision": true}
+      ],
+      "vision": true,
+      "history_chars": 65000,
+      "options": {"max_tokens": 4096},
+      "key_env": "AMOS_LOCAL_AI_API_KEY",
+      "label": "Qwen 3.8 27B (AMOS RTX 5090)"
+    },
+    "local": {
+      "url": "http://127.0.0.1:8080/v1",
+      "self_hosted": true,
+      "model": "qwen3.8-35b-a3b-distill",
+      "options": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "reasoning_format": "deepseek",
+        "reasoning_budget_tokens": 384
+      },
+      "history_chars": 15000,
+      "local_thinking": true,
+      "default_effort": "medium",
+      "thinking_budgets": {"low": 384, "medium": 4096, "high": 12288},
+      "thinking_timeout_seconds": 300,
+      "label": "Qwen 3.8 Distill (local)"
+    },
+    "openai": {
+      "url": "https://api.openai.com/v1",
+      "key_env": "OPENAI_API_KEY",
+      "models": [
+        {
+          "label": "GPT-6.2 Sol",
+          "id": "gpt-6.2-sol"
+        },
+        {
+          "label": "GPT-6 Astra",
+          "id": "gpt-6-astra"
+        },
+        {
+          "label": "GPT-6.2 Astra",
+          "id": "gpt-6.2-astra"
+        }
+      ]
+    },
+    "anthropic": {
+      "url": "https://api.anthropic.com/v1",
+      "api_style": "anthropic",
+      "key_env": "ANTHROPIC_API_KEY",
+      "models": [
+        {
+          "label": "Claude Fable 5.2",
+          "id": "claude-fable-5-2"
+        },
+        {
+          "label": "Claude Opus 5.5",
+          "id": "claude-opus-5-5"
+        }
+      ]
+    },
+    "gemini": {
+      "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "key_env": "GEMINI_API_KEY",
+      "model": "gemini-4-neon",
+      "timeout_seconds": 300,
+      "models": [
+        {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "vision": true},
+        {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon", "vision": true},
+        {"id": "gemini-4-argon", "label": "Gemini 4 Argon", "vision": true},
+        {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "vision": true}
+      ]
+    },
+    "amos-qwen": {
+      "url": "https://platform.custom.amoslabs.com/v1",
+      "model": "auto",
+      "mcp_auth": "amos",
+      "expected_served_model": "amos-qwen38-27b-fp8",
+      "timeout_seconds": 570,
+      "history_chars": 65000,
+      "options": {
+        "reasoning_effort": "medium",
+        "max_tokens": 4096
+      },
+      "label": "Qwen 3.8 27B (AMOS)"
+    }
+  },
+  "mcp": {
+    "amos": {
+      "url": "https://platform.custom.amoslabs.com/mcp",
+      "token_env": "AMOS_ACCESS_TOKEN",
+      "allow": [],
+      "issuer": "https://platform.custom.amoslabs.com",
+      "authorization_origin": "https://app.amoslabs.com",
+      "scopes": [
+        "app:read",
+        "data:read",
+        "receipts:read"
+      ],
+      "discovery": "amos"
+    },
+    "nuvola": {
+      "url": "https://your-tenant.nuvolaacademy.com/mcp",
+      "token_env": "NUVOLA_ACCESS_TOKEN",
+      "allow": [],
+      "issuer": "https://your-tenant.nuvolaacademy.com",
+      "scopes": [
+        "mcp"
+      ],
+      "read_tools": [
+        "finance_board",
+        "revenue_summary",
+        "finance_history",
+        "finance_truth",
+        "tcole_cycle",
+        "churn_snapshot",
+        "org_subscriptions",
+        "ticket_stats",
+        "evaluations",
+        "find_users",
+        "user_record",
+        "qbo_accounts"
+      ],
+      "review_read_actions": {"support": ["list", "show"]},
+      "read_actions": {
+        "course": [
+          "list_courses",
+          "course",
+          "list_drafts",
+          "draft",
+          "list_slides",
+          "outcomes"
+        ]
+      }
+    }
+  },
+  "brave": {
+    "aws_secret": "",
+    "region": "us-east-1",
+    "backend": "amos"
+  }
+}

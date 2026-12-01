@@ -1,0 +1,24 @@
+@page {
+  size: __PAPER__;
+  margin: 17mm 19mm 19mm;
+  @bottom-left { content: "__FOOTER__"; color: #476169; font: 9pt sans-serif; }
+  @bottom-right { content: counter(page) " / " counter(pages); color: #476169; font: 9pt sans-serif; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 10.5pt/1.43 "Liberation Sans", sans-serif; color: #192b30; overflow-wrap: anywhere; }
+.brand { border-top: 3pt solid #185a60; padding-top: 9pt; display: flex; justify-content: space-between; gap: 16pt; font-weight: bold; color: #185a60; }
+.kind, dt { text-transform: uppercase; font-size: 8pt; font-weight: bold; letter-spacing: .1em; color: #476169; }
+h1 { font: normal 28pt/1.12 "Liberation Serif", serif; margin: 18pt 0 13pt; max-width: 95%; }
+dl { display: flex; flex-wrap: wrap; gap: 9pt 22pt; margin: 0 0 12pt; padding: 10pt 0; border-block: .6pt solid #afc1c3; }
+dl > div:first-child { flex: 1; min-width: 40%; }
+dd { margin: 3pt 0 0; white-space: pre-line; }
+p { margin: 0; orphans: 3; widows: 3; white-space: pre-line; }
+header { break-inside: avoid; }
+section { margin-top: 16pt; }
+.new-page { break-before: page; }
+h2 { margin: 0; padding-bottom: 5pt; border-bottom: 1pt solid #42787c; font: bold 14pt/1.25 "Liberation Sans", sans-serif; color: #15494e; break-after: avoid; }
+.with-price { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 13pt; }
+.amount { font-variant-numeric: tabular-nums; text-align: right; white-space: pre; }
+.item { border-bottom: .5pt solid #d4dfe0; padding: 6pt 0; break-inside: avoid; }
+.item p { margin: 0; }
+.sign { margin-top: 18pt; padding-top: 7pt; width: fit-content; min-width: 12em; border-top: 1pt solid #829b9d; break-inside: avoid; }

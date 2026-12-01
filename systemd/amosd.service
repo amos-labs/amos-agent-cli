@@ -1,0 +1,13 @@
+[Unit]
+Description=AMOS Always-On Personal Agent & Multi-Agent DAG Supervisor
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 __AMOSD_SCRIPT__ run --interval 5 --port 7741 --desktop-notify
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
