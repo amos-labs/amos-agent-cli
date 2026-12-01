@@ -11,9 +11,6 @@ import signal
 import tempfile
 from uuid import uuid4
 
-from conversation_index import ConversationIndex
-from conversation_history import load_history, pending_index, recent_history
-
 
 def state_directory():
     explicit = os.environ.get("AMOS_STATE_DIR", "").strip()
@@ -41,6 +38,10 @@ def write_private_json(path, data, *, newline=False):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+from conversation_index import ConversationIndex
+from conversation_history import load_history, pending_index, recent_history
 
 
 class Notes:
