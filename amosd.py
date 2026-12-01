@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Always-on headless AMOS supervisor daemon (amosd): advances DAGs, watches background jobs, runs scheduled routines, and serves a local loopback control API."""
 import argparse
+from datetime import datetime
 import fcntl
 import http.server
 import json
@@ -22,6 +23,7 @@ import company_brain
 import dag_runner
 import jobs
 import model_router
+import morning_triage
 
 HERE = Path(__file__).resolve().parent
 
@@ -45,9 +47,29 @@ def routines_path():
 DEFAULT_WATCHDOG_MAX_AGE_SECONDS = 24 * 3600
 
 DEFAULT_ROUTINES = [
+    {"name": "morning_triage", "handler": "morning_triage", "at_time": "07:30", "dispatch_synthesis": True, "enabled": True},
     {"name": "executive_brief", "handler": "executive_brief", "interval_seconds": 14400, "enabled": True},
     {"name": "sync_offline_reviews", "handler": "sync_offline_reviews", "interval_seconds": 300, "enabled": True},
 ]
+
+
+def _routine_is_due(routine, current):
+    """Return True when an enabled routine is due by daily local wall-clock at_time ('HH:MM') or interval_seconds."""
+    last_run = float(routine.get("last_run", 0.0) or 0.0)
+    at_time = routine.get("at_time")
+    if isinstance(at_time, str) and ":" in at_time:
+        parts = at_time.strip().split(":", 1)
+        try:
+            hour = int(parts[0])
+            minute = int(parts[1])
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                now_dt = datetime.fromtimestamp(current)
+                scheduled_today = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp()
+                return current >= scheduled_today and last_run < scheduled_today
+        except (ValueError, OSError, OverflowError):
+            pass
+    interval = max(10, int(routine.get("interval_seconds", 3600)))
+    return (current - last_run) >= interval
 
 
 def load_or_create_token():
@@ -221,6 +243,18 @@ class Supervisor:
         except Exception:
             return None
 
+    def run_morning_triage(self, *, dispatch_synthesis=True, auto_tick=True, now=None):
+        return morning_triage.run_morning_triage(
+            self.brain,
+            supervisor=self,
+            dags=self.dags,
+            dispatch_synthesis=bool(dispatch_synthesis),
+            auto_tick=bool(auto_tick),
+            enable_desktop_notify=self.enable_desktop_notify,
+            notify_fn=notify_desktop,
+            now=now,
+        )
+
     def _run_due_routines(self, current):
         routines = load_routines()
         executed = []
@@ -228,12 +262,20 @@ class Supervisor:
         for routine in routines:
             if not routine.get("enabled", True):
                 continue
-            interval = max(10, int(routine.get("interval_seconds", 3600)))
-            last_run = float(routine.get("last_run", 0.0))
-            if current - last_run < interval:
+            if not _routine_is_due(routine, current):
                 continue
+            interval = max(10, int(routine.get("interval_seconds", 3600)))
             handler = routine.get("handler")
-            if handler == "executive_brief":
+            if handler == "morning_triage":
+                try:
+                    self.run_morning_triage(
+                        dispatch_synthesis=bool(routine.get("dispatch_synthesis", True)),
+                        auto_tick=False,
+                        now=current,
+                    )
+                except Exception:
+                    pass
+            elif handler == "executive_brief":
                 brief = self.brain.format_brief(now=current)
                 self.brain.enqueue_decision(
                     source="amosd", kind="executive_brief", priority="digest",
@@ -568,6 +610,18 @@ def start_control_server(supervisor, *, port=0, token=None):
                 body = self._read_json_body()
                 if path == "/tick":
                     self._send_json(200, supervisor.tick())
+                elif path == "/triage":
+                    dispatch_synthesis = body.get("dispatch_synthesis", True)
+                    if not isinstance(dispatch_synthesis, bool):
+                        raise ValueError("dispatch_synthesis must be a boolean.")
+                    auto_tick = body.get("auto_tick", True)
+                    if not isinstance(auto_tick, bool):
+                        raise ValueError("auto_tick must be a boolean.")
+                    result = supervisor.run_morning_triage(
+                        dispatch_synthesis=dispatch_synthesis,
+                        auto_tick=auto_tick,
+                    )
+                    self._send_json(200, result)
                 elif path == "/ask":
                     auto_tick = body.get("auto_tick", True)
                     if not isinstance(auto_tick, bool):
@@ -782,10 +836,23 @@ def main(argv=None):
     inbox_p.add_argument("--status", default="open", choices=("open", "resolved", "all"))
     inbox_p.add_argument("--resolve", nargs=2, metavar=("ITEM_ID", "NOTE"), help="Resolve an open inbox item.")
     inbox_p.add_argument("--port", type=int, default=7741, help="Loopback control API port.")
+
+    triage_p = sub.add_parser("triage", help="Run Morning Triage now (live AMOS + Nuvola sync, brief, optional Qwen synthesis).")
+    triage_p.add_argument("--no-synthesis", action="store_true", help="Skip dispatching the background synthesis DAG.")
+    triage_p.add_argument("--port", type=int, default=7741, help="Loopback control API port.")
     args = parser.parse_args(argv)
 
     if args.command == "status":
         print(json.dumps(read_daemon_status(), indent=2))
+        return 0
+    if args.command == "triage":
+        payload = {"dispatch_synthesis": not args.no_synthesis, "auto_tick": True}
+        try:
+            data = daemon_api_request("POST", "/triage", payload, port=args.port, timeout=45.0)
+        except urllib.error.URLError:
+            sup = Supervisor()
+            data = sup.run_morning_triage(dispatch_synthesis=not args.no_synthesis, auto_tick=True)
+        print(json.dumps(data, indent=2))
         return 0
     if args.command == "tick":
         sup = Supervisor()
