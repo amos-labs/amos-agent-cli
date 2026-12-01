@@ -2022,16 +2022,27 @@ def interactive(args, config, session, conversations):
                 else:
                     raise ValueError("Use /initiatives [list|add TITLE|done ID].")
             elif command == "/daemon":
-                sub = value.strip() or "status"
+                sub, _, rest = value.strip().partition(" ")
+                sub = sub or "status"
+                rest = rest.strip()
                 if sub == "status":
                     print(json.dumps(amosd.read_daemon_status(), indent=2))
                 elif sub == "tick":
                     print(json.dumps(amosd.Supervisor().tick(), indent=2))
+                elif sub == "ask":
+                    if not rest:
+                        raise ValueError("Use /daemon ask PROMPT.")
+                    try:
+                        res = amosd.ask_daemon(rest, repo=str(args.repo))
+                    except RuntimeError as exc:
+                        raise ValueError(str(exc)) from None
+                    print(f"Sent to always-on AMOS supervisor: dag={res['dag_id']} job={res.get('job_id') or '-'} status={res['status']}")
+                    print(f"Inspect with /dag show {res['dag_id']} (or /inbox once finished).")
                 elif sub == "install-systemd":
                     target = amosd.install_systemd_unit()
                     print(f"Installed {target}\nEnable with: systemctl --user daemon-reload && systemctl --user enable --now amosd.service")
                 else:
-                    raise ValueError("Use /daemon [status|tick|install-systemd].")
+                    raise ValueError("Use /daemon [status|tick|ask PROMPT|install-systemd].")
             elif command == "/dag":
                 store = dag_runner.DAGStore()
                 sub, _, rest = value.partition(" ")
@@ -2044,6 +2055,20 @@ def interactive(args, config, session, conversations):
                         node_summary = ", ".join(f"{n['name']}={n['status']}" for n in dag["nodes"])
                         print(f"  {dag['id']} [{dag['status']}] {dag['title']} "
                               f"(energy {dag['energy_spent']}/{dag['energy_budget']}) · {node_summary}")
+                elif sub == "show":
+                    if not rest:
+                        raise ValueError("Use /dag show DAG_ID.")
+                    dag = store.get_dag(rest)
+                    if dag is None:
+                        raise ValueError(f"Unknown DAG: {rest}")
+                    print(f"DAG {dag['id']} [{dag['status']}] {dag['title']} (energy {dag['energy_spent']}/{dag['energy_budget']})")
+                    print(f"  Objective: {dag['objective']}")
+                    for n in dag["nodes"]:
+                        route = f" ({n['provider']}/{n['model']})" if n.get("provider") or n.get("model") else ""
+                        jid = f" job={n['job_id']}" if n.get("job_id") else ""
+                        print(f"  - {n['name']} [{n['kind']}/{n['agent']}{route}] status={n['status']}{jid}")
+                        if n.get("result_summary"):
+                            print(f"      {n['result_summary'][:240]}")
                 elif sub == "approve" or sub == "reject":
                     dag_id, _, rest2 = rest.partition(" ")
                     gate_name, _, note = rest2.strip().partition(" ")
@@ -2055,7 +2080,7 @@ def interactive(args, config, session, conversations):
                     status = amosd.Supervisor().tick()
                     print(f"Ticked supervisor (active DAGs: {status['active_dags']}, open inbox: {status['open_inbox']}).")
                 else:
-                    raise ValueError("Use /dag [list|tick|approve DAG_ID GATE|reject DAG_ID GATE].")
+                    raise ValueError("Use /dag [list|show DAG_ID|tick|approve DAG_ID GATE|reject DAG_ID GATE].")
             elif command == "/key":
                 key_profiles = {name: profile["key_env"] for name, profile in config["profiles"].items()
                                 if profile.get("key_env")}
@@ -2596,7 +2621,7 @@ def route_worker_question(directory, job, config, question, needs_user=False, sh
 
 def execute_job_stage(directory, job, control_directory, control_job):
     profile_path = Path(job["profiles"])
-    config = json.loads(profile_path.read_text())
+    config = model_router.load_providers_config(profile_path)
     session = Session(directory / "session.json")
     session.mode = job["agent"]
     editing = bool(job.get("base"))

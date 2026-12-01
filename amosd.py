@@ -13,7 +13,10 @@ import socketserver
 import subprocess
 import sys
 import threading
-from time import sleep, time
+from time import monotonic, sleep, time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import company_brain
 import dag_runner
@@ -113,16 +116,43 @@ def daemon_tick_lock_path():
 
 def default_job_dispatcher(dag, node):
     """Launch a real detached background worker job matching jobs.create_job & execute_job_stage contracts."""
+    pre_id = (node.get("job_id") or "").strip() or None
+    if pre_id:
+        existing_dir = jobs.job_directory(pre_id)
+        if (existing_dir / "job.json").exists():
+            existing = jobs.inspect_job(existing_dir)
+            if existing.get("status") == "created":
+                existing = jobs.launch(existing_dir, HERE / "harness.py")
+            st = existing.get("status")
+            if st == "completed":
+                return {"status": "completed", "job_id": pre_id, "summary": existing.get("result") or "Completed"}
+            if st in {"failed", "blocked", "cancelled", "interrupted"}:
+                return {"status": "failed", "job_id": pre_id, "summary": existing.get("detail") or st}
+            return {"status": "running", "job_id": pre_id}
+
     config_path = HERE / "providers.json"
     config = model_router.load_providers_config(config_path)
     agent = node.get("agent") or "coding"
-    provider, model = model_router.select_primary(config, None, agent)
-    profile = config.get("profiles", {}).get(provider) or {}
-    model = model or model_router.resolved_model_id(profile) or "qwen3.8-27b-128k"
+    node_provider = (node.get("provider") or "").strip()
+    node_model = (node.get("model") or "").strip()
+    if node_provider:
+        provider = node_provider
+        profile = config.get("profiles", {}).get(provider) or {}
+        model = node_model or model_router.resolved_model_id(profile) or "qwen3.8-27b-128k"
+    else:
+        provider, model = model_router.select_primary(config, None, agent)
+        profile = config.get("profiles", {}).get(provider) or {}
+        model = node_model or model or model_router.resolved_model_id(profile) or "qwen3.8-27b-128k"
     orch_provider, orch_model = model_router.select_primary(config, None, "orchestrator")
     orch_profile = config.get("profiles", {}).get(orch_provider) or {}
     orch_model = orch_model or model_router.resolved_model_id(orch_profile) or model
     repo_path = Path(node.get("repo") or os.getcwd()).expanduser().resolve()
+    task_text = (node.get("task") or dag["objective"]).strip()
+    upstream = node.get("upstream_summaries") or {}
+    if upstream:
+        lines = [f"- {dep}: {str(text).strip()}" for dep, text in upstream.items() if str(text).strip()]
+        if lines:
+            task_text = task_text + "\n\nUpstream outputs from completed dependencies:\n" + "\n".join(lines)
     snapshot = {
         "version": 1,
         "mode": agent,
@@ -145,8 +175,9 @@ def default_job_dispatcher(dag, node):
         HERE / "harness.py",
         f"dag:{dag['id']}",
         snapshot,
+        identifier=pre_id,
         agent=agent,
-        task=node.get("task") or dag["objective"],
+        task=task_text,
         repo=str(repo_path),
         provider=provider,
         model=model,
@@ -311,13 +342,137 @@ class Supervisor:
                 finally:
                     fcntl.flock(guard, fcntl.LOCK_UN)
 
+    def submit_ask(self, prompt, *, title="", agent="orchestrator", repo="", tenant_id="",
+                   provider="", model="", energy_budget=100, wall_clock_budget_s=1800.0, auto_tick=True):
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Provide a non-empty prompt.")
+        prompt = prompt.strip()
+        if len(prompt) > 4000:
+            raise ValueError("Prompt must be 4000 characters or fewer.")
+        title_str = dag_runner._require_str(title, "title", default="").strip()
+        agent_name = dag_runner._require_str(agent, "agent", default="orchestrator").strip() or "orchestrator"
+        repo_str = dag_runner._require_str(repo, "repo", default="").strip()
+        tenant_str = dag_runner._require_str(tenant_id, "tenant_id", default="").strip()
+        provider_str = dag_runner._require_str(provider, "provider", default="").strip()
+        model_str = dag_runner._require_str(model, "model", default="").strip()
+        energy_budget = dag_runner._require_int(energy_budget, "energy_budget", minimum=1)
+        wall_clock_budget_s = dag_runner._require_positive_finite_float(wall_clock_budget_s, "wall_clock_budget_s")
+        clean_title = title_str or prompt.splitlines()[0][:120]
+        dag_id = self.dags.create_dag(
+            clean_title,
+            prompt[:2000],
+            [{
+                "name": "respond",
+                "kind": "agent",
+                "agent": agent_name,
+                "task": prompt,
+                "repo": repo_str,
+                "provider": provider_str,
+                "model": model_str,
+                "energy_cost": 10,
+            }],
+            tenant_id=tenant_str,
+            energy_budget=energy_budget,
+            wall_clock_budget_s=wall_clock_budget_s,
+        )
+        if auto_tick:
+            self.tick()
+        dag = self.dags.get_dag(dag_id)
+        job_id = ""
+        if dag and dag.get("nodes"):
+            job_id = dag["nodes"][0].get("job_id") or ""
+        return {
+            "dag_id": dag_id,
+            "job_id": job_id,
+            "status": dag["status"] if dag else "pending",
+            "dag": dag,
+        }
+
+    def submit_dag(self, *, title, objective="", nodes=None, tenant_id="", energy_budget=100,
+                   wall_clock_budget_s=3600.0, auto_tick=True):
+        title = dag_runner._require_str(title, "title", default="")
+        objective = dag_runner._require_str(objective, "objective", default="")
+        tenant_str = dag_runner._require_str(tenant_id, "tenant_id", default="").strip()
+        energy_budget = dag_runner._require_int(energy_budget, "energy_budget", minimum=1)
+        wall_clock_budget_s = dag_runner._require_positive_finite_float(wall_clock_budget_s, "wall_clock_budget_s")
+        if not isinstance(nodes, list) or not nodes:
+            raise ValueError("Provide a non-empty list of DAG nodes.")
+        dag_id = self.dags.create_dag(
+            title,
+            objective or title,
+            nodes,
+            tenant_id=tenant_str,
+            energy_budget=energy_budget,
+            wall_clock_budget_s=wall_clock_budget_s,
+        )
+        if auto_tick:
+            self.tick()
+        return {"dag_id": dag_id, "dag": self.dags.get_dag(dag_id)}
+
+    def inspect_job_public(self, job_id):
+        directory = jobs.job_directory(job_id)
+        if not (directory / "job.json").exists():
+            raise LookupError(f"Job not found: {job_id}")
+        job = jobs.inspect_job(directory)
+        return {
+            "id": job["id"],
+            "owner": job.get("owner", ""),
+            "agent": job.get("agent", ""),
+            "status": job.get("status", ""),
+            "provider": job.get("provider", ""),
+            "model": job.get("model", ""),
+            "repo": job.get("repo", ""),
+            "task": job.get("task", ""),
+            "progress": job.get("progress", ""),
+            "detail": job.get("detail", ""),
+            "result": job.get("result", ""),
+            "updated": job.get("updated"),
+            "pending_question": jobs.pending_question(job),
+        }
+
+    def answer_job(self, job_id, *, answer, question_id=None):
+        directory = jobs.job_directory(job_id)
+        if not (directory / "job.json").exists():
+            raise LookupError(f"Job not found: {job_id}")
+        job = jobs.inspect_job(directory)
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("Provide a non-empty answer.")
+        if question_id is not None and not isinstance(question_id, str):
+            raise ValueError("question_id must be a string.")
+        qid = (question_id or "").strip()
+        if not qid:
+            pending = jobs.pending_question(job)
+            if not pending:
+                raise ValueError("This job has no pending question.")
+            qid = pending["id"]
+        jobs.launch(directory, HERE / "harness.py", answer=(qid, answer.strip()))
+        for item in self.brain.list_inbox(status="open", limit=200):
+            if item["source"] == "amosd:job_watchdog" and item.get("ref_id") == job_id and item.get("kind") == "awaiting_answer":
+                try:
+                    self.brain.resolve_decision(item["id"], f"answered via amosd comms API (question {qid})")
+                except ValueError:
+                    pass
+        return self.inspect_job_public(job_id)
+
+    def steer_job(self, job_id, message):
+        directory = jobs.job_directory(job_id)
+        if not (directory / "job.json").exists():
+            raise LookupError(f"Job not found: {job_id}")
+        if not isinstance(message, str):
+            raise ValueError("Provide a correction of 1–4000 characters.")
+        count = jobs.steer_job(directory, message)
+        return {"job_id": job_id, "queued_guidance": count}
+
 
 class _ThreadedLoopbackServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+MAX_REQUEST_BODY_BYTES = 262144
+
+
 def start_control_server(supervisor, *, port=0, token=None):
-    """Start a loopback-only authenticated HTTP status/control API for CLI, Omarchy bar, and AMOS Desktop."""
+    """Start a loopback-only authenticated HTTP status/control/comms API for CLI, Omarchy bar, and AMOS Desktop."""
     expected_token = token or load_or_create_token()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -334,35 +489,167 @@ def start_control_server(supervisor, *, port=0, token=None):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_json_body(self):
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                raise ValueError("Invalid Content-Length header.") from None
+            if length < 0:
+                raise ValueError("Invalid Content-Length header.")
+            if length > MAX_REQUEST_BODY_BYTES:
+                raise OverflowError(f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes.")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ValueError("Request body must be valid UTF-8 JSON.") from None
+            if not isinstance(data, dict):
+                raise ValueError("Request body must be a JSON object.")
+            return data
+
         def do_GET(self):
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            if self.path == "/status":
-                self._send_json(200, {
-                    "ticks": supervisor.ticks,
-                    "last_tick": supervisor.last_tick,
-                    "open_inbox": len(supervisor.brain.list_inbox(status="open")),
-                    "active_dags": len(supervisor.dags.list_dags(active_only=True)),
-                    "routing": model_router.load_routing_overrides(),
-                })
-            elif self.path == "/inbox":
-                self._send_json(200, {"items": supervisor.brain.list_inbox(status="open")})
-            elif self.path == "/dags":
-                self._send_json(200, {"dags": supervisor.dags.list_dags(active_only=False)})
-            elif self.path == "/brief":
-                self._send_json(200, supervisor.brain.cross_company_brief())
-            else:
-                self._send_json(404, {"error": "not_found"})
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = urllib.parse.parse_qs(parsed.query)
+            segments = [urllib.parse.unquote(seg) for seg in path.strip("/").split("/") if seg]
+            try:
+                if path == "/status":
+                    self._send_json(200, {
+                        "ticks": supervisor.ticks,
+                        "last_tick": supervisor.last_tick,
+                        "open_inbox": len(supervisor.brain.list_inbox(status="open")),
+                        "active_dags": len(supervisor.dags.list_dags(active_only=True)),
+                        "routing": model_router.load_routing_overrides(),
+                    })
+                elif path == "/inbox":
+                    raw_status = (query.get("status", ["open"])[0] or "open").strip().lower()
+                    if raw_status == "all":
+                        status_filter = None
+                    elif raw_status in {"open", "resolved"}:
+                        status_filter = raw_status
+                    else:
+                        raise ValueError("status query parameter must be open, resolved, or all.")
+                    self._send_json(200, {"items": supervisor.brain.list_inbox(status=status_filter)})
+                elif path == "/dags":
+                    active_only = (query.get("active", ["0"])[0] or "0").strip().lower() in {"1", "true", "yes"}
+                    self._send_json(200, {"dags": supervisor.dags.list_dags(active_only=active_only)})
+                elif len(segments) == 2 and segments[0] == "dags":
+                    dag = supervisor.dags.get_dag(segments[1])
+                    if dag is None:
+                        raise LookupError(f"DAG not found: {segments[1]}")
+                    self._send_json(200, {"dag": dag})
+                elif len(segments) == 2 and segments[0] == "jobs":
+                    self._send_json(200, {"job": supervisor.inspect_job_public(segments[1])})
+                elif path == "/brief":
+                    self._send_json(200, supervisor.brain.cross_company_brief())
+                else:
+                    self._send_json(404, {"error": "not_found"})
+            except LookupError as exc:
+                self._send_json(404, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception:
+                self._send_json(500, {"error": "internal_error"})
 
         def do_POST(self):
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            if self.path == "/tick":
-                self._send_json(200, supervisor.tick())
-            else:
-                self._send_json(404, {"error": "not_found"})
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            segments = [urllib.parse.unquote(seg) for seg in path.strip("/").split("/") if seg]
+            try:
+                body = self._read_json_body()
+                if path == "/tick":
+                    self._send_json(200, supervisor.tick())
+                elif path == "/ask":
+                    auto_tick = body.get("auto_tick", True)
+                    if not isinstance(auto_tick, bool):
+                        raise ValueError("auto_tick must be a boolean.")
+                    result = supervisor.submit_ask(
+                        body.get("prompt"),
+                        title=body.get("title", ""),
+                        agent=body.get("agent", "orchestrator"),
+                        repo=body.get("repo", ""),
+                        tenant_id=body.get("tenant_id", ""),
+                        provider=body.get("provider", ""),
+                        model=body.get("model", ""),
+                        energy_budget=body.get("energy_budget", 100),
+                        wall_clock_budget_s=body.get("wall_clock_budget_s", 1800.0),
+                        auto_tick=auto_tick,
+                    )
+                    self._send_json(202, result)
+                elif path == "/dags":
+                    auto_tick = body.get("auto_tick", True)
+                    if not isinstance(auto_tick, bool):
+                        raise ValueError("auto_tick must be a boolean.")
+                    result = supervisor.submit_dag(
+                        title=body.get("title", ""),
+                        objective=body.get("objective", ""),
+                        nodes=body.get("nodes"),
+                        tenant_id=body.get("tenant_id", ""),
+                        energy_budget=body.get("energy_budget", 100),
+                        wall_clock_budget_s=body.get("wall_clock_budget_s", 3600.0),
+                        auto_tick=auto_tick,
+                    )
+                    self._send_json(201, result)
+                elif len(segments) == 4 and segments[0] == "dags" and segments[2] == "gates":
+                    dag_id, gate_name = segments[1], segments[3]
+                    approved = body.get("approved", True)
+                    if not isinstance(approved, bool):
+                        raise ValueError("approved must be a boolean.")
+                    auto_tick = body.get("auto_tick", True)
+                    if not isinstance(auto_tick, bool):
+                        raise ValueError("auto_tick must be a boolean.")
+                    note = body.get("note", "")
+                    if not isinstance(note, str):
+                        raise ValueError("note must be a string.")
+                    if supervisor.dags.get_dag(dag_id) is None:
+                        raise LookupError(f"DAG not found: {dag_id}")
+                    supervisor.dags.approve_gate(dag_id, gate_name, approved=approved, note=note)
+                    if auto_tick:
+                        supervisor.tick()
+                    self._send_json(200, {"dag": supervisor.dags.get_dag(dag_id)})
+                elif len(segments) == 3 and segments[0] == "inbox" and segments[2] == "resolve":
+                    item_id = segments[1]
+                    resolution = body.get("resolution", "")
+                    if not isinstance(resolution, str) or not resolution.strip():
+                        raise ValueError("Provide a non-empty resolution.")
+                    try:
+                        supervisor.brain.resolve_decision(item_id, resolution)
+                    except ValueError as exc:
+                        if "not found" in str(exc).lower():
+                            raise LookupError(str(exc)) from None
+                        raise
+                    self._send_json(200, {"resolved": True, "item_id": item_id})
+                elif len(segments) == 3 and segments[0] == "jobs" and segments[2] == "answer":
+                    job_id = segments[1]
+                    result = supervisor.answer_job(
+                        job_id,
+                        answer=body.get("answer"),
+                        question_id=body.get("question_id"),
+                    )
+                    self._send_json(200, {"job": result})
+                elif len(segments) == 3 and segments[0] == "jobs" and segments[2] == "steer":
+                    job_id = segments[1]
+                    result = supervisor.steer_job(job_id, body.get("message"))
+                    self._send_json(200, result)
+                else:
+                    self._send_json(404, {"error": "not_found"})
+            except OverflowError as exc:
+                self._send_json(413, {"error": str(exc)})
+            except LookupError as exc:
+                self._send_json(404, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception:
+                self._send_json(500, {"error": "internal_error"})
 
         def log_message(self, *args):
             pass
@@ -371,6 +658,65 @@ def start_control_server(supervisor, *, port=0, token=None):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, expected_token
+
+
+def daemon_api_request(method, path, payload=None, *, port=7741, token=None, timeout=15.0):
+    """Send an authenticated JSON request to the local amosd loopback control API (bypassing any HTTP proxy)."""
+    auth_token = token or load_or_create_token()
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else (b"" if method == "POST" else None)
+    headers = {"Authorization": f"Bearer {auth_token}"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(port)}{path}",
+        data=data,
+        method=method,
+        headers=headers,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.reason
+        try:
+            err_body = json.loads(exc.read().decode("utf-8"))
+            detail = err_body.get("error") or detail
+        except Exception:
+            pass
+        finally:
+            exc.close()
+        raise RuntimeError(f"amosd HTTP {exc.code}: {detail}") from None
+
+
+def ask_daemon(prompt, *, title="", agent="orchestrator", repo="", tenant_id="", provider="", model="",
+               port=7741, token=None, fallback_local=True):
+    """Send a prompt to the running amosd supervisor (falling back to local Supervisor when offline)."""
+    payload = {
+        "prompt": prompt,
+        "title": title,
+        "agent": agent,
+        "repo": repo,
+        "tenant_id": tenant_id,
+        "provider": provider,
+        "model": model,
+        "auto_tick": True,
+    }
+    try:
+        return daemon_api_request("POST", "/ask", payload, port=port, token=token)
+    except urllib.error.URLError:
+        if not fallback_local:
+            raise
+        return Supervisor().submit_ask(
+            prompt,
+            title=title,
+            agent=agent,
+            repo=repo,
+            tenant_id=tenant_id,
+            provider=provider,
+            model=model,
+            auto_tick=True,
+        )
 
 
 def read_daemon_status():
@@ -415,6 +761,27 @@ def main(argv=None):
     sub.add_parser("tick", help="Run one supervisor heartbeat tick and exit.")
     sub.add_parser("status", help="Show current amosd heartbeat and inbox/DAG status.")
     sub.add_parser("install-systemd", help="Install ~/.config/systemd/user/amosd.service.")
+    ask_p = sub.add_parser("ask", help="Send a prompt/task to the always-on AMOS supervisor.")
+    ask_p.add_argument("prompt", help="Prompt or task for the always-on supervisor.")
+    ask_p.add_argument("--title", default="", help="Optional short title for the tracked DAG.")
+    ask_p.add_argument("--agent", default="orchestrator", help="Target agent role (default: orchestrator).")
+    ask_p.add_argument("--repo", default="", help="Optional workspace path.")
+    ask_p.add_argument("--tenant-id", default="", help="Optional company tenant ID.")
+    ask_p.add_argument("--provider", default="", help="Optional explicit provider override.")
+    ask_p.add_argument("--model", default="", help="Optional explicit model override.")
+    ask_p.add_argument("--port", type=int, default=7741, help="Loopback control API port.")
+    ask_p.add_argument("--wait", action="store_true", help="Wait for completion and print the result.")
+    ask_p.add_argument("--timeout", type=float, default=180.0, help="Wait timeout in seconds.")
+
+    dags_p = sub.add_parser("dags", help="List tracked DAGs or inspect one DAG by ID.")
+    dags_p.add_argument("dag_id", nargs="?", default="", help="Optional DAG ID to inspect.")
+    dags_p.add_argument("--active", action="store_true", help="Show active DAGs only.")
+    dags_p.add_argument("--port", type=int, default=7741, help="Loopback control API port.")
+
+    inbox_p = sub.add_parser("inbox", help="List or resolve Decision Inbox items via amosd.")
+    inbox_p.add_argument("--status", default="open", choices=("open", "resolved", "all"))
+    inbox_p.add_argument("--resolve", nargs=2, metavar=("ITEM_ID", "NOTE"), help="Resolve an open inbox item.")
+    inbox_p.add_argument("--port", type=int, default=7741, help="Loopback control API port.")
     args = parser.parse_args(argv)
 
     if args.command == "status":
@@ -427,6 +794,75 @@ def main(argv=None):
     if args.command == "install-systemd":
         target = install_systemd_unit()
         print(f"Installed {target}\nEnable with: systemctl --user daemon-reload && systemctl --user enable --now amosd.service")
+        return 0
+    if args.command == "ask":
+        result = ask_daemon(
+            args.prompt,
+            title=args.title,
+            agent=args.agent,
+            repo=args.repo or os.getcwd(),
+            tenant_id=args.tenant_id,
+            provider=args.provider,
+            model=args.model,
+            port=args.port,
+            fallback_local=True,
+        )
+        if not args.wait:
+            print(json.dumps(result, indent=2))
+            return 0
+        dag_id = result["dag_id"]
+        deadline = monotonic() + max(1.0, float(args.timeout))
+        while monotonic() < deadline:
+            try:
+                dag = daemon_api_request("GET", f"/dags/{urllib.parse.quote(dag_id, safe='')}", port=args.port).get("dag")
+            except urllib.error.URLError:
+                sup = Supervisor()
+                sup.tick()
+                dag = sup.dags.get_dag(dag_id)
+            if dag and dag["status"] in dag_runner.TERMINAL_DAG_STATES | {"awaiting_approval"}:
+                print(json.dumps(dag, indent=2))
+                return 0 if dag["status"] == "completed" else 1
+            sleep(1.0)
+        print(json.dumps({"timeout": True, "dag_id": dag_id}, indent=2))
+        return 2
+    if args.command == "dags":
+        if args.dag_id:
+            try:
+                data = daemon_api_request("GET", f"/dags/{urllib.parse.quote(args.dag_id, safe='')}", port=args.port)
+            except urllib.error.URLError:
+                dag = dag_runner.DAGStore().get_dag(args.dag_id)
+                if dag is None:
+                    print(f"DAG not found: {args.dag_id}", file=sys.stderr)
+                    return 1
+                data = {"dag": dag}
+        else:
+            query = "?active=1" if args.active else ""
+            try:
+                data = daemon_api_request("GET", f"/dags{query}", port=args.port)
+            except urllib.error.URLError:
+                data = {"dags": dag_runner.DAGStore().list_dags(active_only=args.active)}
+        print(json.dumps(data, indent=2))
+        return 0
+    if args.command == "inbox":
+        if args.resolve:
+            item_id, note = args.resolve
+            try:
+                data = daemon_api_request(
+                    "POST",
+                    f"/inbox/{urllib.parse.quote(item_id, safe='')}/resolve",
+                    {"resolution": note},
+                    port=args.port,
+                )
+            except urllib.error.URLError:
+                company_brain.CompanyBrain().resolve_decision(item_id, note)
+                data = {"resolved": True, "item_id": item_id}
+        else:
+            try:
+                data = daemon_api_request("GET", f"/inbox?status={args.status}", port=args.port)
+            except urllib.error.URLError:
+                status_filter = None if args.status == "all" else args.status
+                data = {"items": company_brain.CompanyBrain().list_inbox(status=status_filter)}
+        print(json.dumps(data, indent=2))
         return 0
 
     lock_path = daemon_lock_path()
