@@ -129,6 +129,8 @@ Packages are discovered on each task. Quote PDF rendering uses local Chromium an
 
 Interactive terminals use a local tmux server. Install tmux on each machine that runs the interactive CLI. Close the terminal or press Ctrl+B and then D to detach. Run `agent` to reattach to the default or last selected conversation. For a named conversation use `agent --session NAME`. The server retains the original process and launch settings while detached. Use `/stop` to interrupt a turn or `/quit` to end the session. A host reboot ends live processes; saved task checkpoints remain available with `/continue`. Local UI clients can use `agent --session NAME --session-control` for tmux's control protocol. Use `--direct` for a terminal-owned session. Explicit mail launches and noninteractive invocations run directly.
 
+When a model request times out during a turn, AMOS shows a retry counter and makes up to five further attempts with the current prompt and tool results. You can interrupt or steer during the wait. With timeout failover enabled, AMOS tries available fallback providers first. If the final request still times out, use `/continue` to resume the saved task.
+
 Run these examples from this directory. Python 3.10+, Git and ripgrep are
 required. Document tools use Poppler and Tesseract when needed.
 
@@ -415,8 +417,8 @@ The harness checks tool-call structure locally. Source audits of named
 files also check citations and quoted excerpts, and implementation plans
 check their required sections. An invalid answer can use an additional
 model turn to repair the specific issue. Ordinary replies do not invoke
-a second model for review. If the provider times out, the harness keeps
-the checkpoint and returns control so you can use `/continue`.
+a second model for review. If the provider exhausts its timeout retries, AMOS pauses with
+the checkpoint available for `/continue`.
 
 Run the scripted regression cases with
 `python -m unittest discover -s tests -v`. They exercise the actual

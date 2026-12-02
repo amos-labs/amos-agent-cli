@@ -19,7 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from time import monotonic, time
+from time import monotonic, sleep, time
 from uuid import uuid4
 from urllib.parse import urlsplit
 from urllib.error import URLError
@@ -79,6 +79,7 @@ from terminal import status as terminal_status
 from oauth import load_token, login
 
 HERE = Path(__file__).resolve().parent
+MODEL_TIMEOUT_RETRIES = 5
 OUTPUT_LIMIT = 6500
 RETENTION_RULE = (
     "When compacting context or writing a checkpoint, preserve every goal, approval, and receipt exactly. "
@@ -268,6 +269,14 @@ def keep_awake(enabled):
                 inhibitor.wait()
             finally:
                 inhibitor.stdout.close()
+
+
+def model_timed_out(error):
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, HTTPStatusError):
+        return error.status in {408, 504}
+    return isinstance(error, TimeoutError)
 
 
 def model_reply(profile, model, messages, tools, label, show_thinking, *, stream_text=True):
@@ -5122,28 +5131,47 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 attempted = 0
                 fallback_on_timeout = bool((config.get("routing") or {}).get("fallback_on_timeout", False))
 
-                def _try_candidate(cand_provider, cand_model, *, blocking_slot):
+                def _try_candidate(cand_provider, cand_model, *, blocking_slot, has_more):
                     nonlocal attempted
                     cand_profile = _candidate_profile(cand_provider, cand_model, profile, model)
                     if cand_profile is None:
                         return None, False, False
                     raw_profile = config["profiles"].get(cand_provider, cand_profile)
                     max_slots = model_router.max_slots_for(raw_profile, cand_model)
-                    with model_router.acquire_slot(cand_provider, cand_model, max_slots, blocking=blocking_slot) as acquired:
-                        if not acquired:
-                            return None, False, True
-                        attempted += 1
-                        model_prompt = prompt if step in {"steering", "conversation"} else with_saved_evidence(
-                            notebook, prompt, tools, cand_profile.get("history_chars"), task_entry, args.task)
-                        reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools, label, thinking, **options)
+                    model_prompt = prompt if step in {"steering", "conversation"} else with_saved_evidence(
+                        notebook, prompt, tools, cand_profile.get("history_chars"), task_entry, args.task)
+                    # Own the timeout budget here, including gateway timeouts. Each
+                    # attempt gets a fresh stream parser. Tools run only after this returns.
+                    cand_profile = {**cand_profile, "defer_http_timeouts": True}
+                    limit = 0 if has_more and fallback_on_timeout else MODEL_TIMEOUT_RETRIES
+                    for retry in range(limit + 1):
+                        try:
+                            with model_router.acquire_slot(cand_provider, cand_model, max_slots,
+                                                           blocking=blocking_slot or retry > 0) as acquired:
+                                if not acquired:
+                                    return None, False, True
+                                if retry == 0:
+                                    attempted += 1
+                                reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools,
+                                                              label, thinking, **options)
+                        except (TimeoutError, URLError, HTTPStatusError) as error:
+                            if not model_timed_out(error) or retry == limit:
+                                raise
+                            delay = min(2 ** retry, 8)
+                            event("model_timeout_retry", step=step, provider=cand_provider, model=cand_model,
+                                  retry=retry + 1, limit=limit, delay_seconds=delay)
+                            terminal_status(f"  • {cand_provider}/{cand_model} timed out. Retrying the current "
+                                            f"model request in {delay}s ({retry + 1}/{limit}).",
+                                            "info", stream=sys.stderr)
+                            with turn_input.interruptible_wait(can_steer=True):
+                                sleep(delay)
+                            continue
                         model_router.record_success(cand_provider, cand_model)
                         return reply, streamed, False
 
                 def _handle_candidate_error(cand_provider, cand_model, error, *, has_more, remaining_count, next_target):
                     nonlocal last_error
-                    is_timeout = isinstance(error, TimeoutError) or (
-                        isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
-                    )
+                    is_timeout = model_timed_out(error)
                     is_auth_missing = _is_auth_unavailable_error(error)
                     is_retryable_http = isinstance(error, HTTPStatusError) and (error.retryable or error.status in {401, 403})
                     is_offline_network = isinstance(error, URLError) and not is_timeout
@@ -5166,7 +5194,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 for index, (cand_provider, cand_model) in enumerate(candidates):
                     has_more = (index + 1 < len(candidates)) or bool(deferred_busy)
                     try:
-                        reply, streamed, slot_busy = _try_candidate(cand_provider, cand_model, blocking_slot=not has_more)
+                        reply, streamed, slot_busy = _try_candidate(cand_provider, cand_model, blocking_slot=not has_more, has_more=has_more)
                         if slot_busy:
                             deferred_busy.append((cand_provider, cand_model))
                             event("model_slot_spillover", step=step, provider=cand_provider, model=cand_model)
@@ -5187,7 +5215,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 for d_idx, (cand_provider, cand_model) in enumerate(deferred_busy):
                     has_more = d_idx + 1 < len(deferred_busy)
                     try:
-                        reply, streamed, _ = _try_candidate(cand_provider, cand_model, blocking_slot=True)
+                        reply, streamed, _ = _try_candidate(cand_provider, cand_model, blocking_slot=True, has_more=has_more)
                         if reply is not None:
                             return reply, streamed
                     except turn_input.SteeringRequested:
@@ -5201,9 +5229,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                         )
                         if action == "stop_timeout":
                             return None, False
-                if isinstance(last_error, TimeoutError) or (
-                    isinstance(last_error, URLError) and isinstance(last_error.reason, TimeoutError)
-                ):
+                if model_timed_out(last_error):
                     event("model_failed", step=step, reason="provider_timeout", error=type(last_error).__name__)
                     return None, False
                 if last_error is not None and attempted > 1:

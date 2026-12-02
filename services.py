@@ -83,7 +83,7 @@ def _retry_delay(attempt, retry_after=None, *, backoff_base=0.5, max_backoff=8.0
 
 
 def request(url, payload=None, headers=None, *, events=None, timeout=90, method=None,
-            retries=0, backoff_base=0.5, max_backoff=8.0, retry_timeouts=False):
+            retries=0, backoff_base=0.5, max_backoff=8.0, retry_timeouts=False, defer_http_timeouts=False):
     endpoint = urllib.parse.urlsplit(url)
     if endpoint.username or endpoint.password or (
         endpoint.scheme != "https" and
@@ -137,6 +137,8 @@ def request(url, payload=None, headers=None, *, events=None, timeout=90, method=
         except urllib.error.HTTPError as error:
             retry_after = _parse_retry_after(getattr(error, "headers", None))
             exc = HTTPStatusError(endpoint.hostname, error.code, retry_after=retry_after)
+            if defer_http_timeouts and exc.status in {408, 504}:
+                raise exc from None
             if attempt + 1 < attempts and exc.retryable and not emitted_events:
                 sleep(_retry_delay(attempt, retry_after, backoff_base=backoff_base, max_backoff=max_backoff))
                 continue
@@ -338,6 +340,8 @@ def _chat_anthropic(profile, model, messages, tools, on_delta=None):
 
     url = profile["url"].rstrip("/") + "/messages"
     req_options = {"retries": profile.get("retries", 2)}
+    if profile.get("defer_http_timeouts"):
+        req_options["defer_http_timeouts"] = True
     if profile.get("timeout_seconds"):
         req_options["timeout"] = profile["timeout_seconds"]
 
@@ -441,6 +445,8 @@ def chat(profile, model, messages, tools, on_delta=None):
         payload["tools"] = tools
     url = profile["url"].rstrip("/") + "/chat/completions"
     options = {"retries": profile.get("retries", 2)}
+    if profile.get("defer_http_timeouts"):
+        options["defer_http_timeouts"] = True
     if profile.get("timeout_seconds"):
         options["timeout"] = profile["timeout_seconds"]
     expected = profile.get("expected_served_model")

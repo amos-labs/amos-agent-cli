@@ -165,7 +165,7 @@ class RunReplayTest(unittest.TestCase):
         )
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": temporary}))
 
-    def run_session(self, commands, *replies, repo=None, profiles=None, schemas=None, extra_args=()):
+    def run_session(self, commands, *replies, repo=None, profiles=None, schemas=None, extra_args=(), timeout_retries=0):
         calls = []
 
         def chat(profile, model, messages, tools, display):
@@ -183,6 +183,8 @@ class RunReplayTest(unittest.TestCase):
             patch.object(sys, "argv", ["harness.py", "--agent", "coding", "--repo",
                                       str(repo or self.root), "--no-keep-awake", *extra_args]),
             patch.object(sys, "stdin", io.StringIO(commands + "\n")),
+            # Existing one-shot timeout fixtures exercise the saved-checkpoint path.
+            patch.object(harness, "MODEL_TIMEOUT_RETRIES", timeout_retries),
             patch.object(harness, "chat", chat),
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             contextlib.redirect_stderr(io.StringIO()) as stderr,
@@ -341,11 +343,91 @@ class RunReplayTest(unittest.TestCase):
         self.assertIn("reason=invalid_tool_batch", output)
         self.assertIn("outcome=repeated", output)
 
+    def test_timeout_after_a_tool_retries_only_the_unfinished_request(self):
+        read = {"path": "src/agentLoop.js", "start_line": 1, "line_count": 5}
+        with patch.object(harness, "sleep") as wait:
+            output, errors, prompts = self.run_session(
+                "Inspect the example.", tool("read_file", read), harness.URLError(TimeoutError()),
+                services.HTTPStatusError("fixture", 504), {"content": "The guard returns the synthesis result."},
+                timeout_retries=harness.MODEL_TIMEOUT_RETRIES)
+        self.assertIn("returns the synthesis result", output)
+        self.assertEqual(prompts[1], prompts[2])
+        self.assertEqual(prompts[2], prompts[3])
+        self.assertIn("summarizeGuardedStop", str(prompts[3]))
+        self.assertEqual(errors.count("Read src/agentLoop.js"), 1)
+        self.assertIn("(1/5)", errors)
+        self.assertIn("(2/5)", errors)
+        self.assertNotIn("Work summary", errors)
+        self.assertEqual([args.args[0] for args in wait.call_args_list], [1, 2])
+
+    def test_stop_during_timeout_backoff_keeps_the_tool_receipt(self):
+        read = {"path": "src/agentLoop.js", "start_line": 1, "line_count": 5}
+        with patch.object(harness, "sleep", side_effect=harness.turn_input.TurnStopped):
+            self.run_session("Inspect the example.", tool("read_file", read), TimeoutError(),
+                             timeout_retries=harness.MODEL_TIMEOUT_RETRIES)
+        _, _, prompts = self.run_session("/continue", {"content": "The guard returns the synthesis result."})
+        self.assertIn("summarizeGuardedStop", str(prompts[0]))
+
+    def test_gemini_partial_tool_stream_and_gateway_timeout_recover_on_same_turn(self):
+        from email.message import Message
+        from urllib.error import HTTPError
+
+        class WireResponse(io.BytesIO):
+            status = 200
+
+            def __init__(self, body, mime):
+                super().__init__(body)
+                self.headers = Message()
+                self.headers["Content-Type"] = mime
+
+        class TimedOutStream(WireResponse):
+            def readline(self, size=-1):
+                line = super().readline(size)
+                if not line:
+                    raise TimeoutError()
+                return line
+
+        def complete(reply, reason):
+            return WireResponse(json.dumps({"choices": [{"message": reply, "finish_reason": reason}]}).encode(),
+                                "application/json")
+
+        read = tool("read_file", {"path": "src/agentLoop.js", "start_line": 1, "line_count": 5})
+        partial = tool("apply_edit", {"path": "stale", "old": "", "new": "stale"})
+        chunk = json.dumps({"choices": [{"delta": partial}]}).encode()
+        responses = [complete(read, "tool_calls"), TimedOutStream(b"data: " + chunk + b"\n", "text/event-stream"),
+                     HTTPError("https://fixture.invalid", 504, "timeout", {}, None),
+                     complete({"content": "The guard returns the synthesis result."}, "stop")]
+        with (patch.dict(os.environ, GEMINI_API_KEY="offline-test"),
+              patch.object(services.urllib.request, "build_opener") as transport,
+              patch.object(harness, "sleep") as wait,
+              patch.object(sys, "argv", ["harness.py", "--agent", "coding", "--provider", "gemini",
+                                         "--model", "gemini-4-carbon", "--repo", str(self.root), "--no-keep-awake"]),
+              patch.object(sys, "stdin", io.StringIO("Inspect the example.\n")),
+              contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr):
+            wire = transport.return_value.open
+            wire.side_effect = responses
+            self.assertEqual(harness.main(), 0)
+        self.assertEqual(wire.call_count, 4)
+        payloads = [json.loads(call.args[0].data) for call in wire.call_args_list]
+        self.assertEqual(payloads[1], payloads[2])
+        self.assertEqual(payloads[2], payloads[3])
+        self.assertIn("summarizeGuardedStop", str(payloads[3]["messages"]))
+        self.assertEqual(wait.call_count, 2)
+        self.assertIn("Retrying the current model request", stderr.getvalue())
+        self.assertIn("The guard returns the synthesis result.", stdout.getvalue())
+        self.assertFalse((self.root / "stale").exists())
+        with harness.Session.open("default") as session:
+            self.assertIsNone(session.pending)
+
     def test_timeout_keeps_checkpoint_for_restart(self):
         read = {"path": "src/agentLoop.js", "start_line": 1, "line_count": 5}
-        output, errors, _ = self.run_session(
-            "Inspect the example.\n/replay", tool("read_file", read), TimeoutError("private-details"),
-        )
+        with patch.object(harness, "sleep") as wait:
+            output, errors, prompts = self.run_session(
+                "Inspect the example.\n/replay", tool("read_file", read), *[TimeoutError("private-details")] * 6,
+                timeout_retries=harness.MODEL_TIMEOUT_RETRIES)
+        self.assertEqual(wait.call_count, 5)
+        self.assertIn("(5/5)", errors)
+        self.assertTrue(all(prompt == prompts[1] for prompt in prompts[2:]))
         self.assertIn("provider_timeout", output)
         self.assertNotIn("private-details", output + errors)
         self.assertEqual(errors.count("Work summary"), 1)
