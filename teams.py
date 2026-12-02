@@ -266,7 +266,7 @@ def supervise(folder, lock_fd):
                         job = jobs.launch(jobs.job_directory(part["id"]), ENTRY, revision=repair["feedback"])
                     if job["status"] == "completed":
                         completed += 1
-                    elif job["status"] in {"awaiting_answer", "awaiting_approval"}:
+                    elif job["status"] in {"awaiting_answer", "awaiting_decision", "awaiting_approval"}:
                         waiting.append(job["id"])
                     elif job["status"] not in jobs.ACTIVE:
                         stopped.append(f"{part['name']} ({job['id']}) stopped: {job['status']}. {job.get('detail','')}")
@@ -308,7 +308,7 @@ def supervise(folder, lock_fd):
             while True:
                 check_cancelled()
                 job = recover(member(team, review, checkout, task, review=True))
-                if job["status"] not in jobs.ACTIVE | {"awaiting_answer","awaiting_approval"}:
+                if job["status"] not in jobs.ACTIVE | {"awaiting_answer","awaiting_decision","awaiting_approval"}:
                     break
                 update(status="awaiting_input" if job["status"].startswith("awaiting") else "reviewing")
                 sleep(.4)

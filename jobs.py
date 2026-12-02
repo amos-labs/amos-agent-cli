@@ -65,6 +65,12 @@ def inspect_job(directory):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                try:
+                    heartbeat = json.loads((directory / "heartbeat.json").read_text())
+                    if heartbeat["pid"] == job.get("worker_pid"):
+                        job["heartbeat"] = heartbeat
+                except (FileNotFoundError, ValueError, KeyError):
+                    pass
                 if (directory / "cancel").exists():
                     job["status"] = "cancel_requested"
             else:
@@ -75,24 +81,42 @@ def inspect_job(directory):
     return job
 
 
+def window_scope(owner):
+    if not isinstance(owner, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", owner):
+        return None
+    try:
+        scope = json.loads((state_directory() / "sessions" / (owner + ".json")).read_text()).get("continuity")
+    except FileNotFoundError:
+        return None
+    if scope:
+        from continuity_sync import open_scope
+        from conversation_events import database, permitted
+        open_scope(scope)
+        with database(scope) as db:
+            permitted(db)
+    return scope
+
+
 def owned_job(identifier, owner):
     directory = job_directory(identifier)
-    if read_job(directory)["owner"] != owner:
+    job = read_job(directory)
+    if job["owner"] != owner and not (job.get("continuity") and job["continuity"] == window_scope(owner)):
         raise ValueError("Job was not found in this session.")
     return directory
 
 
 def list_jobs(owner):
     root = state_directory() / "jobs"
+    scope = window_scope(owner)
     jobs = []
     for path in root.glob("*/job.json"):
         job = read_job(path.parent)
-        if job["owner"] == owner:
+        if job["owner"] == owner or (scope and job.get("continuity") == scope):
             jobs.append(inspect_job(path.parent))
     return sorted(jobs, key=lambda job: job["updated"], reverse=True)
 
 
-def launch(directory, entry_point, *, resume=False, answer=None, answer_from=None, revision=None, automatic_recovery=False):
+def launch(directory, entry_point, *, resume=False, answer=None, answer_from=None, revision=None, automatic_recovery=False, replay_checks=False, approve_action=None, repaired_environment=None):
     with (directory / "worker.lock").open("a") as lock:
         deadline = monotonic() + 2
         while True:
@@ -109,8 +133,27 @@ def launch(directory, entry_point, *, resume=False, answer=None, answer_from=Non
         job = read_job(directory)
         if job.get("assignment") and (directory.parent.parent / "teams" / job["assignment"] / "cancel").exists():
             raise ValueError("The assignment was cancelled.")
-        if resume and job.get("coding_cli"):
+        if resume and job.get("coding_cli") and not (approve_action and job["status"] == "awaiting_decision"):
             raise ValueError("Coding review results are immutable. Use agent coding retry ID to create a new review.")
+        if approve_action:
+            import worker_recovery
+            worker_recovery.approve(job, approve_action)
+            job["database_grant"] = worker_recovery.check_binding(job)
+            job["continue_after_recovery"]=True
+            replay_checks = True
+        if job["status"] == "awaiting_decision" and not approve_action:
+            raise ValueError("This job requires its specific pending decision.")
+        if replay_checks:
+            if (job.get("coding_cli") and not approve_action) or not job.get("patch_sha256") or not job.get("checks"):
+                raise ValueError("Choose an editable job with a saved patch and approved checks.")
+            job["replay_checks"] = True
+            job["replay_id"] = uuid4().hex
+        if repaired_environment is not None:
+            current=(job.get("blocker") or {}).get("error_code")
+            if job["status"]!="blocked" or current!=repaired_environment or job.get("repaired_environment")==current:
+                raise ValueError("This environment recovery has already run or the blocker has changed.")
+            job["repaired_environment"]=current
+            job.pop("blocker",None)
         if automatic_recovery:
             if not resume or job["status"] != "interrupted" or job.get("automatic_restarts", 0) >= 1:
                 raise ValueError("Automatic recovery already attempted or work has resumed.")
@@ -134,7 +177,7 @@ def launch(directory, entry_point, *, resume=False, answer=None, answer_from=Non
             if answer_from:
                 question["shared_from"] = answer_from
             job["answer_launch_pending"] = question_id
-        elif resume and job["status"] not in {"interrupted", "partial", "blocked", "cancelled", "awaiting_approval"}:
+        elif resume and job["status"] not in {"interrupted", "partial", "blocked", "cancelled", "awaiting_approval", "awaiting_decision"}:
             raise ValueError("This job has no stopped work to resume.")
         (directory / "cancel").unlink(missing_ok=True)
         (directory / "finishing").unlink(missing_ok=True)
@@ -282,12 +325,12 @@ def cancel_job(directory):
             pass
         else:
             job = read_job(directory)
-            if job["status"] == "awaiting_answer":
+            if job["status"] in {"awaiting_answer", "awaiting_decision"}:
                 save_job(directory, job, status="cancelled", detail="Cancelled while waiting for an answer.")
                 return job
     with control_lock(directory):
         job = inspect_job(directory)
-        if job["status"] == "awaiting_answer":
+        if job["status"] in {"awaiting_answer", "awaiting_decision"}:
             # The outgoing worker can still hold its inherited lock during teardown.
             (directory / "cancel").touch(mode=0o600)
             save_job(directory, job, status="cancelled", detail="Cancelled while waiting for an answer.")
@@ -406,7 +449,7 @@ def wait_for_dependencies(directory, job):
             prior = inspect_job(owned_job(identifier, job["owner"]))
             if prior["status"] == "completed":
                 continue
-            if prior["status"] not in ACTIVE | {"awaiting_answer", "awaiting_approval"}:
+            if prior["status"] not in ACTIVE | {"awaiting_answer", "awaiting_approval", "awaiting_decision"}:
                 raise ValueError(f"Prerequisite {identifier} is {prior['status']}. Resolve it before resuming.")
             pending.append(identifier)
         if pending:
@@ -471,7 +514,9 @@ def run_worker(directory, lock_fd, execute):
             with execution_slot(directory, job):
                 check_cancel(directory)
                 save_job(directory, job, status="running", worker_pid=os.getpid(), attempts=job.get("attempts", 0) + 1)
-                result = execute(directory, job)
+                from worker_recovery import heartbeat
+                with heartbeat(directory, job):
+                    result = execute(directory, job)
                 with control_lock(directory):
                     check_cancel(directory)
                     save_job(directory, job, **result)
@@ -488,3 +533,23 @@ def run_worker(directory, lock_fd, execute):
             raise
         finally:
             notify_review_sync(job)
+
+
+def decline_decision(directory, action):
+    import worker_recovery
+    with (directory / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        job = read_job(directory)
+        worker_recovery.approve(job, action)
+        save_job(directory, job, status="cancelled", detail="Isolated database declined. Patch retained.")
+        return job
+
+
+def expire_decision(directory, action):
+    with (directory / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        job = read_job(directory)
+        b = job.get("blocker") or {}
+        if job["status"] == "awaiting_decision" and b.get("action_id") == action and b["expires_at"] <= time():
+            save_job(directory, job, status="blocked", detail="Database decision expired. Replay to request a new decision.")
+        return job

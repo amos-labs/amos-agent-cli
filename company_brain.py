@@ -14,16 +14,7 @@ MAX_CACHE_TTL_SECONDS = 24 * 3600
 MIN_CACHE_TTL_SECONDS = 15 * 60
 
 
-def state_directory():
-    explicit = os.environ.get("AMOS_STATE_DIR", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    branded = state / "amos-agent-cli"
-    if branded.exists():
-        return branded
-    return state / "coding-harness"
-
+from state_paths import state_directory
 
 def brain_db_path():
     return state_directory() / "amos_brain.sqlite3"

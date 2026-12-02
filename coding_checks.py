@@ -1,5 +1,7 @@
 """Platform sandboxes for independent checks and editable coding worktrees."""
 import json
+import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import worker_env
 import worker_gems
 
 
@@ -14,7 +17,7 @@ SYSTEM_PATH = ("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin" 
                else "/usr/local/bin:/usr/bin:/bin")
 
 
-def check_command(command, repo, scratch, *, platform=None, git_objects=None, gems=None, install_gems=False):
+def check_command(command, repo, scratch, *, platform=None, git_objects=None, gems=None, install_gems=False, runtime=None, rails=False, postgres=None):
     platform = platform or sys.platform
     repo, scratch = Path(repo).resolve(), Path(scratch).resolve()
     args = shlex.split(command)
@@ -81,12 +84,48 @@ def check_command(command, repo, scratch, *, platform=None, git_objects=None, ge
                           "--setenv", "GIT_OPTIONAL_LOCKS", "0"]
         gem_mounts = (["--bind" if install_gems else "--ro-bind", str(gems), prefix, "--setenv", "GEM_HOME", prefix]
                       if gems else [])
+        runtime_args, prefixes = worker_env.runtime_mounts(runtime)
+        checkout = ["--bind" if git_objects else "--ro-bind", str(repo), "/work"]
+        if rails:
+            checkout = ["--tmpfs", "/work"]
+            for child in sorted(repo.iterdir()):
+                if child.name in {".git", "tmp", "log", "storage"} or child.name.startswith(".env"):
+                    continue
+                target = "/work/" + child.name
+                if child.is_symlink():
+                    checkout.extend(["--symlink", os.readlink(child), target])
+                else:
+                    checkout.extend(["--ro-bind", str(child), target])
+            for name in ("tmp", "log", "storage"):
+                checkout.extend(["--tmpfs", "/work/" + name])
+            for name in ("config/master.key", "config/credentials"):
+                target = repo / name
+                if target.exists() and not target.is_symlink() and not (repo / "config").is_symlink():
+                    checkout.extend(["--tmpfs", "/work/" + name] if target.is_dir()
+                                    else ["--ro-bind", "/dev/null", "/work/" + name])
+            checkout.extend(["--remount-ro", "/work"])
+            runtime_args += ["--setenv", "BUNDLE_FROZEN", "true", "--setenv", "RAILS_ENV", "test", "--setenv", "DISABLE_SSE", "true",
+                             "--setenv", "SECRET_KEY_BASE", "amos-synthetic-test-key-" * 4]
+        if postgres:
+            if postgres != Path("/usr"):
+                runtime_args.extend(["--ro-bind", str(postgres), "/run/amos-pg"])
+                prefixes.insert(0, "/run/amos-pg/bin")
+            passwd = scratch / "passwd"
+            passwd.write_text(f"amos:x:{os.getuid()}:{os.getgid()}:AMOS:/tmp:/bin/sh\n")
+            setup = scratch / "setup"
+            setup.mkdir()
+            runtime_args += ["--ro-bind", str(passwd), "/etc/passwd", "--bind", str(setup), "/run/amos-setup",
+                             "--setenv", "PGHOST", "/tmp/pg/socket", "--setenv", "PGIP", "/tmp/pg/socket",
+                             "--setenv", "PGUSER", "amos", "--setenv", "DATABASE_URL",
+                             "postgresql:///amos_test?host=/tmp/pg/socket&user=amos"]
+            args = ["/bin/bash", "-c", worker_env.POSTGRES_SETUP, "amos-test-db", *args]
+        path = ":".join([*prefixes, path])
         return [
             sandbox, "--unshare-all", "--die-with-parent", "--clearenv",
             "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib",
             "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/bin", "/bin",
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind" if git_objects else "--ro-bind", str(repo), "/work", *git_mounts, *gem_mounts, *alias, "--chdir", "/work",
+            *checkout, *git_mounts, *gem_mounts, *alias, *runtime_args, "--chdir", "/work",
             "--setenv", "PATH", path, "--setenv", "HOME", "/tmp",
             "--setenv", "TMPDIR", "/tmp", "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "--", *args,
@@ -94,13 +133,24 @@ def check_command(command, repo, scratch, *, platform=None, git_objects=None, ge
     raise ValueError("No approved-check sandbox is configured for this operating system.")
 
 
-def run_check(command, repo, process, *, worker=False):
+def run_check(command, repo, process, *, worker=False, test_database=False, gems=None):
     with tempfile.TemporaryDirectory(prefix="amos-coding-check-") as scratch:
         if worker:
             # Interpret the original approved expression inside the read-only sandbox.
             command = shlex.join(["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", command])
-        argv, environment = check_command(command, repo, scratch, gems=worker_gems.active(repo) if worker else None)
-        return process(argv, repo, timeout=300, env=environment)
+        runtime = worker_env.ruby_runtime(repo) if worker else None
+        rails = worker and sys.platform.startswith("linux") and worker_env.rails_postgres(repo)
+        postgres = worker_env.postgres_prefix() if rails and test_database else None
+        argv, environment = check_command(command, repo, scratch, runtime=runtime, rails=rails, postgres=postgres,
+                                          gems=gems or (worker_gems.active(repo,runtime=runtime) if worker else None))
+        result = process(argv, repo, timeout=300, env=environment)
+        if (rails and not postgres and result[0] and re.search(
+                r"(ActiveRecord::(?:DatabaseConnectionError|ConnectionNotEstablished|NoDatabaseError)|PG::ConnectionBad)", result[1])):
+            raise worker_env.EnvironmentBlocked("database_permission", "The Rails checks need an isolated test database.",
+                                                authority="isolated_postgres")
+        if postgres and not (Path(scratch) / "setup/ready").exists():
+            raise worker_env.EnvironmentBlocked("database_setup", "Test environment setup failed. " + result[1][-1800:])
+        return result
 
 
 def shell_available():
@@ -132,10 +182,34 @@ def run_worktree_shell(command, repo, process, *, timeout):
             (view / "objects").symlink_to(objects, target_is_directory=True)
         else:
             (view / "objects").mkdir()
+        runtime=worker_env.ruby_runtime(repo)
         argv, env = check_command(shlex.join(["/bin/bash", "--noprofile", "--norc", "-c", command]),
-                                  repo, scratch, git_objects=objects, gems=worker_gems.active(repo))
+                                  repo, scratch, git_objects=objects, gems=worker_gems.active(repo,runtime=runtime), runtime=runtime)
         return process(argv, repo, timeout=timeout, env=env)
 
 
 def install_gem(repo, name, version, process):
-    return worker_gems.install(repo, name, version, process, check_command, SYSTEM_PATH)
+    runtime = worker_env.ruby_runtime(repo)
+    path = f"{runtime[1]}/bin:{SYSTEM_PATH}" if runtime else SYSTEM_PATH
+
+    def command(*args, **kwargs):
+        return check_command(*args, runtime=runtime, **kwargs)
+    return worker_gems.install(repo, name, version, process, command, path)
+
+
+def project_preflight(repo, process):
+    runtime=worker_env.ruby_runtime(repo)
+    if not runtime:
+        return
+    rail=worker_env.rails_postgres(repo)
+    with tempfile.TemporaryDirectory(prefix="amos-preflight-") as scratch:
+        probe=["ruby","--disable-gems","-e","exit(RUBY_VERSION == ARGV.fetch(0) ? 0 : 1)",runtime[0]]
+        argv,env=check_command(shlex.join(probe),repo,scratch,runtime=runtime,rails=rail)
+        code,output=process(argv,repo,timeout=20,env=env)
+        if code:
+            raise worker_env.EnvironmentBlocked("ruby_probe",f"Could not verify Ruby {runtime[0]} inside the sandbox. "+output[-600:])
+        if (repo/"Gemfile.lock").is_file():
+            argv,env=check_command("bundle check",repo,scratch,runtime=runtime,rails=rail,gems=worker_gems.active(repo,runtime=runtime))
+            code,output=process(argv,repo,timeout=60,env=env)
+            if code:
+                raise worker_env.EnvironmentBlocked("bundle_check","Locked dependencies are unavailable in the worker. "+output[-1000:])

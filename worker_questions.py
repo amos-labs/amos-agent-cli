@@ -27,7 +27,7 @@ def chat_job(job):
             and job.get("agent") != "mail")
 
 
-def chat_jobs():
+def chat_jobs(*, include_coding=False):
     for path in (state_directory() / "jobs").glob("*/job.json"):
         if path.is_symlink() or path.parent.is_symlink() or not re.fullmatch(r"[0-9a-f]{12}", path.parent.name):
             continue
@@ -35,7 +35,7 @@ def chat_jobs():
             job = jobs.read_job(path.parent)
         except (ValueError, FileNotFoundError):
             continue
-        if isinstance(job, dict) and job.get("id") == path.parent.name and chat_job(job):
+        if isinstance(job, dict) and job.get("id") == path.parent.name and (chat_job(job) or (include_coding and job.get("coding_cli") and not job.get("private"))):
             yield job
 
 
@@ -181,4 +181,34 @@ def inbox(entry=ENTRY):
             elif q.get("source") == "user" and not q.get("shared_from"):
                 answers.append((q.get("answered_at", job.get("updated", 0)), {**row, "answer": q["answer"]}))
     answers.sort(key=lambda item: item[0], reverse=True)
-    return {"questions": questions, "answers": [row for _, row in answers[:30]]}
+    result = {"questions": questions, "answers": [row for _, row in answers[:30]]}
+    decisions = []
+    for job in chat_jobs(include_coding=True):
+        from coding_sync import read_json
+        ledger=read_json(jobs.job_directory(job["id"])/"worker-decision-sync.json") or {}
+        b = job.get("blocker") or {}
+        if ledger and not b.get("action_id"):
+            spec=ledger["spec"]
+            b={"action_id":spec["action_id"].replace("-",""),"required_authority":spec["action"],"summary":"Isolated test database"}
+
+        if b.get("action_id") and b.get("required_authority") == "isolated_postgres":
+            decisions.append({"action": b["action_id"], "job": job["id"], "owner":job["owner"],
+                              "company": (job.get("continuity") or {}).get("tenant_id"),
+                              "status":ledger.get("status") or job["status"], "summary":job.get("detail") or b["summary"],
+                              "shared":bool((job.get("continuity") or {}).get("origin"))})
+    if decisions:
+        result["decisions"] = decisions
+    return result
+
+def decide(owner,identifier,action,choice):
+    directory=jobs.owned_job(identifier,owner)
+    job=jobs.read_job(directory)
+    if not (chat_job(job) or job.get("coding_cli")) or (job.get("continuity") or {}).get("origin"):
+        raise ValueError("Use the authenticated company decision page for a shared job.")
+    if choice=="approve":
+        result=jobs.launch(directory,ENTRY,resume=True,approve_action=action)
+    elif choice=="decline":
+        result=jobs.decline_decision(directory,action)
+    else:
+        raise ValueError("Choose approve or decline.")
+    return {"id":identifier,"status":result["status"]}

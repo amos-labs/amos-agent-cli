@@ -174,6 +174,9 @@ class Notebook:
                     id INTEGER PRIMARY KEY, scope TEXT NOT NULL, signature TEXT NOT NULL,
                     version TEXT NOT NULL, observed TEXT NOT NULL, source TEXT NOT NULL, body TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS execution_receipts (
+                    note_id INTEGER PRIMARY KEY REFERENCES observations(id), receipt TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS by_scope ON observations(scope, id);
                 CREATE INDEX IF NOT EXISTS by_call ON observations(scope, signature, id);
                 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
@@ -190,13 +193,15 @@ class Notebook:
                                       (self.scope,)).fetchone()[0]
 
     @optional_storage(None)
-    def save(self, signature, version, source, body):
+    def save(self, signature, version, source, body, execution=None):
         db = self.connect()
         observed = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with db:
             cursor = db.execute("INSERT INTO observations(scope,signature,version,observed,source,body) "
                                 "VALUES(?,?,?,?,?,?)", (self.scope, signature, version, observed, source, body))
             row = cursor.lastrowid
+            if execution is not None:
+                db.execute("INSERT INTO execution_receipts VALUES(?,?)",(row,json.dumps(execution)))
             db.execute("INSERT INTO words(rowid,source,body) VALUES(?,?,?)", (row, source, body))
         return row
 
@@ -383,3 +388,8 @@ class Notebook:
                 break
             lines.append(line[:remaining])
         return "\n".join(lines)
+
+
+def execution_receipt(command, code, output):
+    return {"exit_code":code, "command_sha256":sha256(command.encode()).hexdigest(),
+            "captured_output_sha256":sha256(output.encode()).hexdigest()}

@@ -70,7 +70,84 @@ def run_cli_fixture(work):
     return harness.main()
 
 
+def run_orchestrator_fixture(work):
+    sys.path.insert(0, str(ROOT))
+    import harness
+
+    def model(profile, model, messages, tools, display):
+        if any(t["function"]["name"] == "select_thread" for t in tools):
+            assert messages[-1]["content"].endswith("Who owns the report?")
+            return {"content": "The preview team owns the report."}
+        (work / "investigating").touch()
+        time.sleep(20)
+        raise AssertionError("The foreground model request was never interrupted")
+
+    harness.chat = model
+    sys.argv = ["agent", "--direct", "--agent", "orchestrator", "--repo", str(work),
+                "--no-keep-awake", "--no-thinking"]
+    return harness.main()
+
+
 class InteractiveControlsTest(unittest.TestCase):
+    def test_interrupted_orchestrator_preserves_order_of_speech_and_explicit_commands(self):
+        sys.path.insert(0, str(ROOT))
+        import turn_input
+        from unittest.mock import patch, Mock
+
+        controls = turn_input.TurnInput(Mock(encoding="utf-8"), conversation=True)
+        with patch.object(controls, "read_lines", side_effect=[
+            ["What happened to the report?", "/steer use the latest draft", "Something else entirely."], [], []
+        ]):
+            for exception, expected in [(turn_input.ConversationInput, "What happened to the report?"),
+                                        (turn_input.SteeringRequested, "use the latest draft"),
+                                        (turn_input.ConversationInput, "Something else entirely.")]:
+                with self.assertRaises(exception) as caught:
+                    controls.check()
+                self.assertIs(type(caught.exception), exception)
+                self.assertEqual(controls.take_updates(), [expected])
+
+    def test_ordinary_message_while_the_orchestrator_is_inside_a_model_call(self):
+        with tempfile.TemporaryDirectory() as home:
+            work = Path(home) / "work"
+            work.mkdir()
+            pid, fd = pty.fork()
+            if pid == 0:
+                env = dict(os.environ, AMOS_STATE_DIR=home, TERM="xterm-256color", NO_COLOR="1",
+                           PROMPT_TOOLKIT_NO_CPR="1")
+                termios.tcsetwinsize(0, (30, 120))
+                os.execve(sys.executable, [sys.executable, __file__, "--orchestrator-fixture", str(work)], env)
+
+            transcript = bytearray()
+            def until(marker):
+                deadline = time.monotonic() + 8
+                while marker not in transcript:
+                    if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+                        self.fail(f"Missing {marker!r}: {bytes(transcript[-800:])!r}")
+                    transcript.extend(os.read(fd, 65536))
+            try:
+                until(str(work).encode())
+                os.write(fd, b"Prepare the preview report.\r")
+                deadline = time.monotonic() + 8
+                while not (work / "investigating").exists():
+                    if time.monotonic() >= deadline:
+                        self.fail("The first foreground task did not start.")
+                    time.sleep(.02)
+                os.write(fd, b"Who owns the report?\r")
+                until(b"The preview team owns the report.")
+                os.write(fd, b"/quit\r")
+                self.assertEqual(os.waitpid(pid, 0)[1], 0)
+                state = json.loads((Path(home) / "sessions/default.json").read_text())
+                self.assertEqual(state["checkpoints"]["orchestrator"]["task"], "Prepare the preview report.")
+                self.assertIn("Who owns the report?", state["history"][-2]["content"])
+            finally:
+                try:
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        os.kill(pid, signal.SIGTERM)
+                        os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
+                os.close(fd)
+
     def test_hangup_preserves_unsent_draft_and_logs_the_exit(self):
         with tempfile.TemporaryDirectory() as temp:
             draft = Path(temp) / "coding-harness/sessions/default.draft"
@@ -239,6 +316,8 @@ class InteractiveControlsTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--orchestrator-fixture"]:
+        sys.exit(run_orchestrator_fixture(Path(sys.argv[2])))
     if sys.argv[1:2] == ["--fixture"]:
         sys.exit(run_cli_fixture(Path(sys.argv[2])))
     unittest.main()

@@ -15,16 +15,7 @@ DEFAULT_COOLDOWN_SECONDS = 90.0
 HARD_OFFLINE_COOLDOWN_SECONDS = 30.0
 
 
-def state_directory():
-    explicit = os.environ.get("AMOS_STATE_DIR", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    branded = state / "amos-agent-cli"
-    if branded.exists():
-        return branded
-    return state / "coding-harness"
-
+from state_paths import state_directory
 
 def local_providers_override_path():
     explicit = os.environ.get("AMOS_PROVIDERS_OVERRIDE", "").strip()

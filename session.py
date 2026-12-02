@@ -12,15 +12,7 @@ import tempfile
 from uuid import uuid4
 
 
-def state_directory():
-    explicit = os.environ.get("AMOS_STATE_DIR", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    branded = state / "amos-agent-cli"
-    if branded.exists():
-        return branded
-    return state / "coding-harness"
+from state_paths import state_directory
 
 
 def write_private_json(path, data, *, newline=False):
@@ -82,6 +74,10 @@ class Notes:
             write_private_json(self.path, notes)
 
 
+class SessionInUse(ValueError):
+    pass
+
+
 class Session:
     def __init__(self, path, *, load=True):
         self.path = path
@@ -101,6 +97,7 @@ class Session:
         self.agent_memories = {}
         self.agent_proposals = {}
         self.volatile = False
+        self.continuity = None
         self.history = []
         self.queued_prompts = {}
         self.next_prompt_id = 1
@@ -116,6 +113,7 @@ class Session:
                 raise ValueError(f"Unsupported session format in {path}.")
             self.projects = data.get("projects", {})
             self.workspaces = data.get("workspaces", {self.mode: data["repo"]})
+            self.continuity = data.get("continuity")
             self.history = load_history(data["history"])
             self.queued_prompts = data.get("queued_prompts", {})
             self.next_prompt_id = data.get("next_prompt_id", 1)
@@ -172,7 +170,7 @@ class Session:
             try:
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ValueError(f"Session {name!r} is already open. Use --session NAME for another session.") from None
+                raise SessionInUse(f"Session {name!r} is already open. Use --session NAME for another session.") from None
             yield directory / (name + ".json")
 
     @classmethod
@@ -191,7 +189,13 @@ class Session:
         # Finish this replacement before accepting another write to the same session.
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
         try:
-            write_private_json(self.path, {**self.snapshot(), "queued_prompts": self.queued_prompts,
+            state = self.snapshot()
+            if self.continuity:
+                if index_history:
+                    from conversation_events import capture
+                    capture(self)
+                state.update(continuity=self.continuity, history=[])
+            write_private_json(self.path, {**state, "queued_prompts": self.queued_prompts,
                                            "next_prompt_id": self.next_prompt_id,
                                            "waiting_turns": self.waiting_turns})
         finally:
@@ -236,6 +240,7 @@ class Session:
     def in_memory(self):
         session = deepcopy(self)
         session.volatile = True
+        session.continuity = None
         session.queued_prompts = {}
         session.next_prompt_id = 1
         return session
@@ -328,7 +333,20 @@ class Conversations:
 
     def enter(self, name, *, create=False, existing=False, remember=False, archive_current=False):
         with ExitStack() as next_guard:
-            target = next_guard.enter_context(Session.open(name))
+            try:
+                target = next_guard.enter_context(Session.open(name))
+            except SessionInUse:
+                if create:
+                    raise
+                source = Session(self.directory / (name + ".json"))
+                if not source.continuity:
+                    raise
+                # Each open window owns its drafts and checkpoints. Both read the same event feed.
+                target = next_guard.enter_context(Session.open("window-" + uuid4().hex))
+                for field in ("continuity", "workspaces", "mode", "last_agent", "agent_models", "base_model",
+                              "custom_agents", "agent_settings", "planner", "thinking_effort", "verification_level"):
+                    setattr(target, field, deepcopy(getattr(source, field)))
+                target.save()
             if create and target.path.exists():
                 raise ValueError(f"Conversation {name!r} already exists. Use /switch {name}.")
             if existing and not target.path.exists():

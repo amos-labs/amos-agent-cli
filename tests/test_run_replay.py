@@ -36,7 +36,7 @@ class RunReplayTest(unittest.TestCase):
             output, _, calls = self.run_session("Give me the version I can tell Liz.",
                 tool("reply_to_user", {"message": "The patch is saved. Bundler stopped before RSpec could run."}),
                 extra_args=("--agent", "orchestrator"), schemas=schemas)
-        self.assertEqual(set(schemas[0]), {"use_workspace", "reply_to_user"})
+        self.assertEqual(set(schemas[0]), {"use_workspace", "reply_to_user", "select_thread"})
         self.assertIn("3.4.12", str(calls[0]))
         self.assertIn("Bundler stopped", output)
         with harness.Session.open("default") as session:
@@ -55,6 +55,65 @@ class RunReplayTest(unittest.TestCase):
         self.assertNotIn("job_status", schemas[0])
         self.assertIn("job_status", schemas[1])
         self.assertIn("no active jobs", output)
+
+    def test_live_conversation_parks_the_exact_foreground_checkpoint(self):
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Prepare the preview report")
+            session.pending.update(evidence=["The report draft is saved"], inflight="publish attempt")
+            identifier = session.pending["turn_id"]
+            session.save()
+        with patch.object(harness.turn_input, "take_updates", return_value=["How many tests ran?"]):
+            output, _, prompts = self.run_session("/continue", harness.turn_input.ConversationInput(),
+                tool("reply_to_user", {"message": "The report draft is saved. I have no test count."}),
+                extra_args=("--agent", "orchestrator", "--verification", "off"))
+        self.assertIn("How many tests ran?", str(prompts[1]))
+        self.assertIn("publish attempt", str(prompts[1]))
+        self.assertIn("no test count", output)
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending["turn_id"], identifier)
+            self.assertEqual(session.pending["task"], "Prepare the preview report")
+            self.assertEqual(session.pending["inflight"], "publish attempt")
+            self.assertEqual(session.waiting_turns, [])
+            self.assertIn("How many tests ran?", session.history[-2]["content"])
+
+    def test_model_revises_a_specific_parked_thread_after_restart(self):
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Write the report")
+            selected = session.pending["turn_id"]
+            session.pending["evidence"] = ["Primary source read for report"]
+            session.start(self.root, "Review the iPhone build", conversation=True)
+            other = deepcopy(session.pending)
+        _, activity, prompts = self.run_session("Make the report a single paragraph.",
+            tool("select_thread", {"turn_id": selected, "action": "revise", "update": "Shortening the report."}),
+            {"content": "Here is the one-paragraph report."},
+            extra_args=("--agent", "orchestrator", "--verification", "off"))
+        self.assertIn("Shortening the report", activity)
+        self.assertIn("Primary source read for report", str(prompts[1]))
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending, other)
+            self.assertEqual(session.waiting_turns, [])
+            self.assertEqual(session.history[-1]["turn_id"], selected)
+            self.assertIn("Make the report a single paragraph.", session.history[-2]["content"])
+
+    def test_invalid_thread_cannot_change_a_job_or_workspace(self):
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Keep the original assignment")
+            original = deepcopy(session.pending)
+        with patch.object(harness.jobs, "steer_job") as steer:
+            _, _, prompts = self.run_session("What did I ask you to do?",
+                tool("select_thread", {"turn_id": "not-in-this-session", "action": "revise", "update": "Changed."}),
+                tool("reply_to_user", {"message": "You asked me to keep the original assignment."}),
+                extra_args=("--agent", "orchestrator", "--verification", "off"))
+        self.assertIn("Select a listed checkpoint", str(prompts[-1]))
+        steer.assert_not_called()
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending, original)
 
     def test_steering_lookup_limit_reports_observed_evidence(self):
         update = {"attempts": 4}

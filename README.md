@@ -264,10 +264,7 @@ Saved exchanges and earlier attempts are indexed. Search picks up older session
 files automatically. Private mail, one-shot tasks and detached job transcripts
 are outside the conversation index.
 
-While the CLI is working, type a correction and press Enter. AMOS cancels a
-pending model response and uses your update in the same conversation. During a
-tool call, it keeps the result and applies the correction before starting the
-next action. You can also type `/steer TEXT`.
+While the main orchestrator is working, you can send an ordinary message. At a safe tool boundary AMOS saves the active task and gives the selected model your message, recent conversation, saved tasks and job records. The model can answer, look up an earlier exchange, ask which task you mean, start another task, or resume a specific checkpoint. In a continuing conversation it can link an explicit correction to its earlier source. Background workers keep their own assignments. Use `/steer TEXT` to explicitly revise the current task or `/jobs steer ID TEXT` to address a worker directly. In a specialist CLI, ordinary input during a run still steers that specialist.
 
 Use `/queue TEXT` during a run or at the prompt to save a follow-up for later.
 The current task continues. Each chat keeps its own numbered queue across
@@ -288,7 +285,7 @@ chat. Use `/steer TEXT` at the prompt to redirect the interrupted task, or
 jobs have their own stop control, `/jobs cancel ID`.
 
 When a foreground chat reaches the model's reply limit or the harness's step or
-tool budget, AMOS saves the turn and asks whether to continue. Reply **yes** to
+tool budget, AMOS saves the turn. In the orchestrator, continue the conversation or choose a budget with `/continue`, `/continue longer` or `/continue unlimited`. In a specialist session, reply **yes** to
 resume in the original workspace with a fresh budget and recent tool evidence.
 Reply **longer** or **yes and make it longer** for four times the usual model steps
 and tool calls on this attempt (720 steps and 2,160 tool calls with the defaults).

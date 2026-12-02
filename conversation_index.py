@@ -57,6 +57,9 @@ class ConversationIndex:
                 data = json.load(source)
             if not isinstance(data, dict) or data.get("version") != 1:
                 raise ValueError(f"Unsupported conversation format for {name}.")
+            if data.get("continuity"):
+                db.execute("DELETE FROM chats WHERE name=?", (name,))
+                return
             history = load_history(data["history"])
             db.execute("""INSERT INTO chats VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET
                        archived=excluded.archived, stamp=excluded.stamp""", (name, archived, stamp))

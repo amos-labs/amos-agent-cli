@@ -15,19 +15,24 @@ class SteeringRequested(Exception):
     """Discard the old plan at a tool boundary and apply pending user input."""
 
 
+class ConversationInput(SteeringRequested):
+    """A new operator message is waiting for an independent conversation turn."""
+
+
 class TurnStopped(KeyboardInterrupt):
     """Explicit /stop uses the same cleanup paths as Ctrl+C."""
 
 
 class TurnInput:
-    def __init__(self, stream, job_command=None, dock=None, history_command=None, queue_command=None):
+    def __init__(self, stream, job_command=None, dock=None, history_command=None, queue_command=None, conversation=False):
         self.history_command = history_command
         self.queue_command = queue_command
         self.dock = dock
         self.job_command = job_command
         self.fd = stream.fileno()
         self.encoding = stream.encoding or "utf-8"
-        self.updates = []
+        self.inputs = []
+        self.conversation = conversation
         self.eof = False
 
     def read_lines(self):
@@ -76,24 +81,31 @@ class TurnInput:
                 raise TurnStopped
             if line == "/steer":
                 continue
-            if line.startswith("/steer "):
+            explicit = line.startswith("/steer ")
+            if explicit:
                 line = line[7:].strip()
             if line:
-                self.updates.append(line)
-        if self.updates and can_steer:
+                self.inputs.append((self.conversation and not explicit, line))
+        if self.inputs and can_steer:
+            if self.inputs[0][0]:
+                raise ConversationInput
             raise SteeringRequested
 
     def take_updates(self):
-        updates, self.updates = self.updates, []
-        return updates
+        messages = []
+        if self.inputs:
+            kind = self.inputs[0][0]
+            while self.inputs and self.inputs[0][0] == kind:
+                messages.append(self.inputs.pop(0)[1])
+        return messages
 
 
 @contextmanager
-def foreground(enabled, stream=None, *, job_command=None, dock=None, history_command=None, queue_command=None):
+def foreground(enabled, stream=None, *, job_command=None, dock=None, history_command=None, queue_command=None, conversation=False):
     stream = sys.stdin if stream is None else stream
     active = enabled and stream.isatty() and termios.tcgetattr(stream.fileno())[3] & termios.ICANON
     with (dock if active and dock else nullcontext()) as editor:
-        controls = TurnInput(stream, job_command, editor, history_command, queue_command) if active else None
+        controls = TurnInput(stream, job_command, editor, history_command, queue_command, conversation) if active else None
         with bind(controls):
             yield controls
 

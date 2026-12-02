@@ -37,9 +37,14 @@ def installation(repo):
     return state
 
 
-def active(repo):
+def active(repo, *, runtime=None):
     """Only look up installed gems for a harness-owned editing worktree."""
     state = installation(repo)
+    if runtime and state and state.get("ruby") != str(runtime[1] / "bin/ruby"):
+        # Older caches were built with SYSTEM_PATH. Their executable shebangs
+        # can force the system Ruby even after mise selected another version.
+        if runtime[1] != Path("/usr") or state.get("ruby"):
+            return None
     return (Path(repo).parent / "dependencies" / state["directory"]).resolve() if state else None
 
 
@@ -56,6 +61,8 @@ def install(repo, name, version, process, sandbox_command, system_path):
     deps = (repo.parent / "dependencies").resolve()
     deps.mkdir(mode=0o700, exist_ok=True)
     state = installation(repo)
+    if state and state.get("ruby", "/usr/bin/ruby") != ruby:
+        state = {}
     old = deps / state["directory"] if state else None
     stamp = f"{name}@{version or 'compatible'}"
     requests = state.get("requests", [])
@@ -89,7 +96,7 @@ def install(repo, name, version, process, sandbox_command, system_path):
                 code, output = process(argv, archives, timeout=300, env=env)
             if code:
                 raise ValueError(f"Gem installation failed for {stamp} (exit {code}). {output.strip()[:1500]}")
-            write_private_json(deps / "ruby.json", {"directory": stage.name, "requests": [*requests, stamp]})
+            write_private_json(deps / "ruby.json", {"directory": stage.name, "requests": [*requests, stamp], "ruby":ruby})
         finally:
             if active(repo) != stage:
                 shutil.rmtree(stage)

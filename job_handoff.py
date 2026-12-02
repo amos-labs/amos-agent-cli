@@ -2,7 +2,6 @@
 
 import json
 import re
-import subprocess
 from time import time
 
 import jobs
@@ -81,7 +80,7 @@ def states(pending, owner):
 
 
 def waiting(job):
-    return job["status"] in jobs.ACTIVE or job["status"] == "awaiting_answer"
+    return job["status"] in jobs.ACTIVE or job["status"] in {"awaiting_answer", "awaiting_decision"}
 
 
 def ready_turn(session, owner):
@@ -103,28 +102,27 @@ def conversation_context(session, owner):
         row = {key: job[key] for key in ("id", "phase", "status", "progress", "detail", "verdict") if job.get(key)}
         row["assignment"] = job.get("task", "").split("\n", 1)[0][:240]
         row["age_seconds"] = max(0, int(time() - job["updated"]))
-        row["checks"] = [{**{k: check.get(k) for k in ("command", "status", "exit_code")},
+        row["checks"] = [{**{k: check.get(k) for k in ("command", "status", "exit_code", "examples", "failures")},
                           "output_excerpt": (check.get("output") or "")[:1800]}
                          for check in job.get("verification", [])[:3]]
+        if job.get("heartbeat"):
+            row["heartbeat"] = job["heartbeat"]
+        if job.get("blocker"):
+            row["blocker"] = job["blocker"]
         if question := jobs.pending_question(job):
             row["pending_question"] = question["text"]
         patch = jobs.job_directory(job["id"]) / "changes.patch"
         if patch.is_file():
             row["saved_patch"] = True
-            try:
-                staged = set(jobs.git(job["repo"], "diff", "--cached", "--name-only", "-z").split("\0"))
-                stats = jobs.git(job["repo"], "apply", "--numstat", "-z", str(patch))
-                paths = [line.split("\t", 2)[2] for line in stats.split("\0") if line.count("\t") >= 2]
-                row["patch_paths"] = paths[:12]
-                row["staged_patch_paths"] = [path for path in paths if path in staged][:12]
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
         snapshots.append(row)
     return snapshots
 
 
 def notice(entries):
     for identifier, job in entries.items():
+        if job["status"] == "awaiting_decision":
+            b = job["blocker"]
+            return f"{b['summary']} /jobs approve {identifier} {b['action_id']} or /jobs decline {identifier} {b['action_id']}"
         if job["status"] == "awaiting_answer" and (question := jobs.pending_question(job)):
             return f"/jobs answer {identifier} {question['id']} · {question['text']}"
     return "Waiting for coding job " + ", ".join(identifier for identifier, job in entries.items() if waiting(job))

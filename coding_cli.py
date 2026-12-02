@@ -87,6 +87,10 @@ def start(args):
     session.repo = str(repo)
     session.base_model = [args.provider, model]
     from coding_sync import review_metadata
+    from continuity_sync import configured
+    link=configured() if getattr(args,"sync_decisions",False) else None
+    if getattr(args,"sync_decisions",False) and not link:
+        raise ValueError("Connect the intended company with /continuity connect before sharing worker decisions.")
     job = jobs.create_job(
         HERE / "harness.py", OWNER, session.snapshot(), coding_cli=True, effort=effort,
         verification_level=getattr(args, "verification", None),
@@ -95,6 +99,7 @@ def start(args):
         github=None, web=False, mcp=[], max_turns=getattr(args, "max_turns", 180), keep_awake=True,
         base=base, checks=checks, acceptance=acceptance, review_patch=None, worktree_bash=getattr(args, "bash", True),
         workflow_models=workflow_models,
+        continuity=link,
         review_sync=review_metadata(args.share_patch),
     )
     return jobs.receipt(job)
@@ -121,6 +126,7 @@ def retry(directory):
     if "effort" in previous:
         fields["effort"] = previous["effort"]
     fields["review_sync"] = retry_metadata(directory, previous)
+    fields["continuity"] = previous.get("continuity")
     snapshot = json.loads((Path(directory) / "session.json").read_text())
     snapshot.update(history=[], pending=None, checkpoints={}, plan=None)
     job = jobs.create_job(HERE / "harness.py", OWNER, snapshot, **fields)
@@ -172,6 +178,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="agent coding")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inbox", help="List outstanding worker questions and recent human answers.")
+    decide=commands.add_parser("decide", help="Decide a local worker environment request.")
+    for field in ("owner","job","action"):
+        decide.add_argument("--"+field,required=True)
+    decide.add_argument("--choice",choices=("approve","decline"),required=True)
     answer = commands.add_parser("answer", help="Read the worker question answer from standard input.")
     for field in ("owner", "job", "question"):
         answer.add_argument("--" + field, required=True)
@@ -182,6 +192,7 @@ def main(argv=None):
     create.add_argument("--task", required=True)
     create.add_argument("--verification", choices=VERIFICATION_LEVELS, help="Override coding verification effort")
     create.add_argument("--effort", choices=EFFORT_LEVELS, help="Reasoning effort for every supported stage")
+    create.add_argument("--sync-decisions", action="store_true", help="Send blocked decisions to the linked company.")
     create.add_argument("--share-patch", action="store_true")
     create.add_argument("--plan", action="store_true", help="Run a separate planner before coding.")
     create.add_argument("--planner-model", nargs=2, metavar=("PROFILE", "MODEL"),
@@ -204,6 +215,8 @@ def main(argv=None):
     try:
         if args.command == "inbox":
             result = worker_questions.inbox()
+        elif args.command == "decide":
+            result=worker_questions.decide(args.owner,args.job,args.action,args.choice)
         elif args.command == "answer":
             result = worker_questions.submit(args.owner, args.job, args.question, sys.stdin.read(4001))
         elif args.command == "start":

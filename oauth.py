@@ -25,13 +25,8 @@ def oauth_request(stage, url, *args):
 def token_file(name):
     if not name or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-_" for c in name):
         raise ValueError("Invalid MCP profile name.")
-    explicit = os.environ.get("AMOS_STATE_DIR", "").strip()
-    if explicit:
-        return Path(explicit).expanduser() / (name + ".json")
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    branded = state / "amos-agent-cli"
-    base = branded if branded.exists() else state / "coding-harness"
-    return base / (name + ".json")
+    from state_paths import state_directory
+    return state_directory() / (name + ".json")
 
 
 def store(name, token, client_id):

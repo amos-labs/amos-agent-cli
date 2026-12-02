@@ -233,8 +233,18 @@ class Supervisor:
                 watchdog_max_age_seconds = DEFAULT_WATCHDOG_MAX_AGE_SECONDS
         self.watchdog_max_age_seconds = max(0.0, float(watchdog_max_age_seconds))
         self._tick_lock = threading.Lock()
+        self.sync_thread = None
+        self.sync_error = None
         self.ticks = 0
         self.last_tick = 0.0
+
+    def _sync_continuity(self):
+        import continuity_sync
+        try:
+            continuity_sync.cycle()
+            self.sync_error = None
+        except (OSError, ValueError, KeyError, RuntimeError) as error:
+            self.sync_error = type(error).__name__
 
     def _poll_job(self, job_id):
         try:
@@ -321,6 +331,35 @@ class Supervisor:
             status = job.get("status")
             if not jid or not status:
                 continue
+            cause=(job.get("blocker") or {}).get("error_code")
+            if status=="blocked" and cause=="ruby_missing" and job.get("repaired_environment")!=cause and not job.get("coding_cli"):
+                import worker_env
+                directory=jobs.job_directory(jid)
+                try:
+                    if worker_env.ruby_runtime(directory/"worktree"):
+                        job=jobs.launch(directory,HERE/"harness.py",resume=True,
+                                        replay_checks=bool(job.get("patch_sha256")),repaired_environment=cause)
+                        status=job["status"]
+                except (ValueError,OSError):
+                    pass
+            if status=="interrupted" and job.get("replay_checks") and not (job.get("continuity") or {}).get("origin"):
+                import worker_recovery
+                directory=jobs.job_directory(jid)
+                try:
+                    if worker_recovery.reconcile(directory,job):
+                        job=jobs.read_job(directory)
+                    elif not job.get("automatic_restarts") and not job.get("coding_cli"):
+                        job=jobs.launch(directory,HERE/"harness.py",resume=True,replay_checks=True,automatic_recovery=True)
+                    status=job["status"]
+                except (OSError,ValueError):
+                    pass
+            if status == "awaiting_decision" and (job.get("blocker") or {}).get("expires_at", current+1) <= current:
+                job = jobs.expire_decision(jobs.job_directory(jid),job["blocker"]["action_id"])
+                status = job["status"]
+            if (status == "running" and job.get("heartbeat")
+                    and current - job["heartbeat"]["updated_at"] > 90):
+                status = "stalled"
+                job["detail"] = "Worker still owns its lock but has stopped sending heartbeats. Last progress: " + job["heartbeat"].get("progress","")
             if status in {"completed", "cancelled", "failed"}:
                 for open_item in watchdog_open_by_ref.get(jid, ()):
                     try:
@@ -328,7 +367,7 @@ class Supervisor:
                     except ValueError:
                         pass
                 continue
-            if status in {"awaiting_answer", "awaiting_approval", "blocked", "interrupted"}:
+            if status in {"awaiting_answer", "awaiting_decision", "awaiting_approval", "blocked", "interrupted", "stalled"}:
                 updated = job.get("updated")
                 if (
                     jid not in active_dag_jobs
@@ -359,6 +398,10 @@ class Supervisor:
                 fcntl.flock(guard, fcntl.LOCK_EX)
                 try:
                     current = time() if now is None else now
+                    import continuity_sync
+                    if continuity_sync.configured() and (not self.sync_thread or not self.sync_thread.is_alive()):
+                        self.sync_thread = threading.Thread(target=self._sync_continuity, daemon=True)
+                        self.sync_thread.start()
                     watched = self._watch_jobs(now=current)
                     dags = self.dags.tick_all(
                         dispatcher=self.dispatcher, poll_job=self._poll_job, now=current, trace_path=trace_path
@@ -375,7 +418,7 @@ class Supervisor:
                         "open_inbox": len(self.brain.list_inbox(status="open")),
                         "offline_mode": model_router.effective_routing({}).get("offline_mode", False),
                         "routines_ran": routines,
-                        "job_alerts": len(watched),
+                        "job_alerts": len(watched), "continuity_error": self.sync_error,
                     }
                     status_path = daemon_status_path()
                     status_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
