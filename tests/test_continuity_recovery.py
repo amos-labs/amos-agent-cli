@@ -44,15 +44,46 @@ class ContinuityTests(unittest.TestCase):
         self.addCleanup(lambda: secondary.guard.close())
         first = primary.enter("company-chat")
         self.addCleanup(lambda: primary.guard.close())
+        first.repo = str(self.root)
         first.continuity = self.scope
         first.history = self.chat.history
         first.save(index_history=True)
         other = secondary.enter("company-chat")
         self.assertNotEqual(first.path, other.path)
         self.assertEqual(first.continuity, other.continuity)
+        self.assertEqual(other.repo, first.repo)
         events.clear(self.scope, other.path.stem)
         self.assertNotIn("seeded preview", events.excerpts(self.scope, context=True, window=other.path.stem))
         self.assertIn("seeded preview", events.excerpts(self.scope, context=True, window=first.path.stem))
+
+    def test_workstation_offers_remote_guidance_only_after_compatible_worker_starts(self):
+        directory = self.root / "job"
+        directory.mkdir()
+        job = {"id":"0123456789ab", "status":"running", "worker_pid":20, "continuity":self.scope}
+        reports = []
+        def api(path, report, key):
+            reports.append(report)
+            return {"revision": report["revision"]}
+        for capability, expected in [(None, False), (19, False), (20, True)]:
+            job["guidance_consumer_pid"] = capability
+            sync.send_job_report(directory, job, "device", api, guidance_enabled=True)
+            self.assertEqual(reports[-1]["accepts_guidance"], expected)
+
+    def test_guidance_receipt_retry_after_worker_closes_preserves_local_updates(self):
+        directory = self.root / "work"
+        directory.mkdir()
+        identifier = str(uuid4())
+        with patch.object(jobs, "inspect_job", return_value={"status":"running","worker_pid":20,"guidance_consumer_pid":20}):
+            jobs.steer_job(directory, "Keep the Tuesday deadline.")
+            jobs.steer_job(directory, "Add risks.", instruction_id=identifier)
+            jobs.steer_job(directory, "Keep it a draft.")
+        with patch.object(jobs, "inspect_job", return_value={"status":"completed"}):
+            self.assertEqual(jobs.steer_job(directory, "Add risks.", instruction_id=identifier), 2)
+            with self.assertRaises(jobs.GuidanceClosed):
+                jobs.steer_job(directory, "Change the deadline.", instruction_id=str(uuid4()))
+            with self.assertRaises(ValueError):
+                jobs.steer_job(directory, "Change the deadline.", instruction_id=identifier)
+        self.assertEqual(jobs.guidance(directory), ["Keep the Tuesday deadline.", "Add risks.", "Keep it a draft."])
 
     def test_shared_jobs_require_matching_window_scope(self):
         directory = jobs.job_directory("0123456789ab")

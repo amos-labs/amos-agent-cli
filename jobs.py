@@ -272,20 +272,42 @@ def control_lock(directory):
         yield
 
 
-def guidance(directory):
+class GuidanceClosed(ValueError):
+    pass
+
+
+def _guidance_records(directory):
     path = directory / "guidance.json"
     return json.loads(path.read_text()) if path.exists() else []
 
 
-def steer_job(directory, message):
+def guidance(directory):
+    return [record["text"] if isinstance(record, dict) else record for record in _guidance_records(directory)]
+
+
+def accepts_remote_guidance(job):
+    # Processes started on an older harness read only plain-text guidance records.
+    return (job["status"] == "running" and bool(job.get("worker_pid"))
+            and job.get("guidance_consumer_pid") == job["worker_pid"])
+
+
+def steer_job(directory, message, *, instruction_id=None):
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 4000:
         raise ValueError("Provide a correction of 1–4000 characters.")
     with control_lock(directory):
+        updates = _guidance_records(directory)
+        if instruction_id is not None:
+            for index, record in enumerate(updates, 1):
+                if isinstance(record, dict) and record["id"] == instruction_id:
+                    if record["text"] != message.strip():
+                        raise ValueError("The instruction ID already has different text.")
+                    return index
         job = inspect_job(directory)
+        if instruction_id is not None and not accepts_remote_guidance(job):
+            raise GuidanceClosed("The worker is no longer accepting remote guidance.")
         if job["status"] not in {"queued", "running"} or (directory / "finishing").exists():
-            raise ValueError("This job is no longer accepting guidance.")
-        updates = guidance(directory)
-        updates.append(message.strip())
+            raise GuidanceClosed("This job is no longer accepting guidance.")
+        updates.append(message.strip() if instruction_id is None else {"id": instruction_id, "text": message.strip()})
         write_private_json(directory / "guidance.json", updates)
         return len(updates)
 
@@ -513,7 +535,9 @@ def run_worker(directory, lock_fd, execute):
             wait_for_dependencies(directory, job)
             with execution_slot(directory, job):
                 check_cancel(directory)
-                save_job(directory, job, status="running", worker_pid=os.getpid(), attempts=job.get("attempts", 0) + 1)
+                pid = os.getpid()
+                save_job(directory, job, status="running", worker_pid=pid,
+                         guidance_consumer_pid=pid, attempts=job.get("attempts", 0) + 1)
                 from worker_recovery import heartbeat
                 with heartbeat(directory, job):
                     result = execute(directory, job)
