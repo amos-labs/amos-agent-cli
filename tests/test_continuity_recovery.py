@@ -181,7 +181,7 @@ class ContinuityTests(unittest.TestCase):
                         )
                     ]
                 },
-                {"content": "You chose the seeded preview."},
+                {"tool_calls": [call("reply", "reply_to_user", message="You chose the seeded preview.")]},
             ]
         )
         prompts = []
@@ -206,6 +206,82 @@ class ContinuityTests(unittest.TestCase):
         self.assertIn("quote the new decision verbatim", prompts[2][-1]["content"])
         with events.database(self.scope) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+
+    def test_scoped_lookup_receipt_and_operator_selection_lifecycle(self):
+        from conversation_history import record_exchange
+
+        events.capture(self.chat)
+        self.chat.start(self.root, "Use the seeded preview", conversation=True)
+        turn = self.chat.pending["turn_id"]
+        result = events.lookup_candidates(self.scope, "seeded", window="chat", turn_id=turn, automatic=True)
+        source = result["matches"][0]["id"]
+        self.assertEqual(events.lookup_receipts(self.scope, turn)[0]["sources"], [source])
+        self.chat.pending["subject_source"] = source
+        record_exchange(
+            self.chat.history,
+            self.root,
+            self.chat.pending["task"],
+            "Confirmed.",
+            self.chat.pending,
+            unfinished=False,
+            resume=False,
+        )
+        self.chat.save(index_history=True)
+
+        def selection(window):
+            return events.lookup_candidates(self.scope, "another matter", window=window)["last_user_selection"]
+
+        carried = events.lookup_candidates(self.scope, "zzzzzz", window="chat", automatic=True)
+        self.assertIn(source, [row["id"] for row in carried["matches"]])
+        self.assertEqual(selection("chat")["source"], source)
+        self.assertIsNone(selection("another-window"))
+        events.clear(self.scope, "chat")
+        self.assertIsNone(selection("chat"))
+        self.assertEqual(
+            events.lookup_candidates(self.scope, "seeded", window="chat", automatic=True)["matches"], []
+        )
+        events.forget(self.scope, source)
+        self.assertFalse(events.lookup_receipts(self.scope, turn))
+
+    def test_shared_contact_cannot_silently_confirm_a_subject(self):
+        import conversation_focus
+        import harness
+
+        with events.database(self.scope) as db:
+            for topic, n in (("red", 1), ("blue", 2)):
+                events.put(
+                    db, events.event_for(db, self.scope, topic, "user", f"Liz approved {topic} for {n} days.")
+                )
+        self.chat.start(self.root, "Back to Liz. How long?", conversation=True)
+
+        def model(prompt, tools):
+            lookup = json.loads(
+                next(
+                    m["content"].split("\n", 1)[1]
+                    for m in prompt
+                    if m["content"].startswith("Scoped lookup receipt")
+                )
+            )
+            chosen = lookup["matches"][0]
+            if len(prompt) > 3:
+                name, args = "clarify_subject", {"question": "Red or blue?"}
+            else:
+                name, args = (
+                    "answer_from_history",
+                    {
+                        "source": chosen["ref"],
+                        "subject": "Liz",
+                        "quote": chosen["text"],
+                        "message": "I picked one.",
+                    },
+                )
+            return {"tool_calls": [{"id": "c", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+        _, response = conversation_focus.choose(
+            self.chat, [], self.root, self.chat.pending["task"], [], [], harness.schema, model
+        )
+        self.assertTrue(response["clarification"])
+        self.assertNotIn("subject_source", self.chat.pending)
 
     def test_sync_idempotent_lost_response_and_two_device_forget(self):
         events.capture(self.chat)

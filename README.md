@@ -266,6 +266,8 @@ are outside the conversation index.
 
 While the main orchestrator is working, you can send an ordinary message. At a safe tool boundary AMOS saves the active task and gives the selected model your message, recent conversation, saved tasks and job records. The model can answer, look up an earlier exchange, ask which task you mean, start another task, or resume a specific checkpoint. In a continuing conversation it can link an explicit correction to its earlier source. Background workers keep their own assignments. Use `/steer TEXT` to explicitly revise the current task or `/jobs steer ID TEXT` to address a worker directly. In a specialist CLI, ordinary input during a run still steers that specialist.
 
+When you return to a contract or decision, AMOS searches the current company's conversation or the current named chat. The model can ask which agreement you mean and carry your answer into the next turn. A sourced answer includes a command to reopen the exchange. In a continuous conversation, use `/history source EVENT_ID` to read it and `/history lookups TURN_ID` to inspect a search receipt. Clearing the window resets its selected subject.
+
 Use `/queue TEXT` during a run or at the prompt to save a follow-up for later.
 The current task continues. Each chat keeps its own numbered queue across
 restarts. Queued text enters the model context when you choose to run it.

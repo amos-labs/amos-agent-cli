@@ -90,6 +90,27 @@ class ConversationTest(unittest.TestCase):
             self.assertIn("Session name must", errors)
             self.assertEqual(Conversations().last(), "mine")
 
+    def test_named_chat_reopens_confirmed_subject_only_in_its_own_history(self):
+        index = ConversationIndex(state_directory())
+        for name, record in (("first", "signed Cobalt amendment"), ("second", "signed Juniper contract")):
+            with Session.open(name) as session:
+                session.history = [
+                    {"role": "user", "content": record}, {"role": "assistant", "content": "Received."},
+                    {"role": "user", "content": "Cobalt", "subject_source": "1/user"} if name == "first"
+                    else {"role": "user", "content": "Thanks"}, {"role": "assistant", "content": "Okay."},
+                ]
+                session.save()
+        for name in ("first", "second"):
+            with Session.open(name) as session:
+                result = index.candidates_in_chat(name, session.history, "unmatchedword")
+                if name == "first":
+                    self.assertEqual(result["last_user_selection"]["source"], "1/user")
+                    self.assertEqual(result["matches"][0]["text"], "signed Cobalt amendment")
+                else:
+                    self.assertIsNone(result["last_user_selection"])
+                    self.assertEqual(result["matches"], [])
+                    self.assertFalse(index.candidates_in_chat(name, session.history, "Cobalt")["matches"])
+
     def test_search_existing_chats_archive_retry_reset_and_source_removal(self):
         index = ConversationIndex(state_directory())
         with Session.open("alpha") as session:

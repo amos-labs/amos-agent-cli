@@ -6,9 +6,6 @@ import re
 import sqlite3
 import sys
 
-from conversation_history import load_history
-
-
 class ConversationIndex:
     def __init__(self, state):
         self.sessions = state / "sessions"
@@ -40,6 +37,8 @@ class ConversationIndex:
             raise ValueError(f"Conversation search database unavailable: {error}") from error
 
     def sync_chat(self, db, name):
+        from conversation_history import load_history
+
         for archived in (False, True):
             folder = self.sessions / "archive" if archived else self.sessions
             path = folder / (name + ".json")
@@ -96,6 +95,34 @@ class ConversationIndex:
                 self.sync_chat(db, name)
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             print(f"Conversation saved. Search index update deferred ({type(error).__name__}).", file=sys.stderr)
+
+    def candidates_in_chat(self, name, history, query):
+        from conversation_history import request_text
+
+        terms = list(dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())))[:48]
+        with self.database() as db:
+            self.sync_chat(db, name)
+            rows = db.execute("""SELECT number FROM words JOIN turns ON turns.id=words.rowid
+                WHERE chat=? AND words MATCH ? ORDER BY rank,number DESC LIMIT 8""",
+                (name, " OR ".join('"' + term + '"' for term in terms))).fetchall() if terms else []
+        numbers = [number for (number,) in rows]
+        previous = None
+        for user in reversed(history[::2]):
+            source = user.get("subject_source", "")
+            number, _, role = source.partition("/")
+            if number.isdecimal() and role in {"user", "assistant"} and 0 < int(number) <= len(history) // 2:
+                previous = {"source": source, "operator_message": request_text(user)[:400]}
+                if int(number) not in numbers:
+                    numbers.append(int(number))
+                break
+        records = []
+        for number in numbers:
+            i = (number - 1) * 2
+            if i + 1 >= len(history):
+                continue
+            for role, body in (("user", request_text(history[i])), ("assistant", history[i + 1]["content"])):
+                records.append({"id": f"{number}/{role}", "topic": str(number), "author": role, "text": body[:550]})
+        return {"scope": name, "query": query[:500], "matches": records, "last_user_selection": previous}
 
     def search_conversations(self, query):
         if not isinstance(query, str) or len(query) > 1000:

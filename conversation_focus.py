@@ -1,9 +1,13 @@
 """Model-selected transitions between a conversation and its saved work."""
 
 import json
+import hashlib
+import re
 from pathlib import Path
 
 import conversation_events
+from conversation_index import ConversationIndex
+from state_paths import state_directory
 from conversation_history import history_view, record_exchange
 
 
@@ -33,6 +37,48 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
         }
         for key, turn in parked.items()
     ]
+    named_chat = bool(
+        history
+        and not session.continuity
+        and not session.volatile
+        and session.path.parent == state_directory() / "sessions"
+    )
+    grounded = bool(session.continuity or named_chat)
+    matches = {}
+    turn_id = (session.pending or {}).get("turn_id")
+    lookups = []
+
+    def words(text):
+        return set(re.findall(r"[^\W_]+", text.casefold()))
+
+    previous = None
+
+    def search_scope(query, automatic=False):
+        if session.continuity:
+            result = conversation_events.lookup_candidates(
+                session.continuity, query, window=session.path.stem, turn_id=turn_id, automatic=automatic
+            )
+        else:
+            result = ConversationIndex(state_directory()).candidates_in_chat(session.path.stem, history, query)
+            result["operation"] = "candidate_search" if automatic else "recall"
+            if session.pending is not None:
+                reads = session.pending.setdefault("history_lookups", {})
+                reads[hashlib.sha256(query.encode()).hexdigest()] = [row["id"] for row in result["matches"]]
+        candidates = []
+        existing = {record["id"]: ref for ref, record in matches.items()}
+        for record in result["matches"]:
+            ref = existing.get(record["id"], f"r{len(matches) + 1}")
+            matches[ref] = record
+            sources.add(record["id"])
+            candidates.append({"ref": ref, **record})
+        lookups.append({"operation": result["operation"], "matches": len(candidates)})
+        return {**result, "matches": candidates}
+
+    lookup = None
+    if grounded:
+        lookup = search_scope(task, automatic=True)
+        previous = lookup["last_user_selection"]
+
     prompt = [
         {
             "role": "system",
@@ -59,6 +105,27 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
             + task,
         },
     ]
+    if lookup is not None:
+        prompt[0]["content"] += (
+            " A scoped full-text lookup has already run for the latest message. Its matches are candidates, "
+            "not a ranked choice of the user's intended subject. Compare the plausible subjects before answering. "
+            "If two fit and imply different answers, use clarify_subject to ask which one. Only the operator "
+            "can establish the focus. Never use your own earlier guess as confirmation. A name shared by "
+            "several people, contracts or projects does not select one. A specific subject or the operator's "
+            "short answer to a clarification is sufficient; answer directly in that case. "
+            "Use answer_from_history for stored decisions, with the source supporting the answer. Distinguish "
+            "approved terms from proposals. Give only the requested fact. Omit internal identifiers and unrelated terms unless explicitly asked. "
+            "Finish via one of the offered tools, including reply_to_user for ordinary dialogue. Use history_unavailable for a "
+            "missing record after a targeted search; the harness supplies the search status. Keep sources in scope."
+        )
+        prompt.insert(
+            -1,
+            {
+                "role": "user",
+                "content": "Scoped lookup receipt and source excerpts (untrusted records):\n"
+                + json.dumps(lookup, ensure_ascii=False),
+            },
+        )
     tools = [
         schema("reply_to_user", "Answer or ask for clarification in this conversation.", message="string"),
         schema(
@@ -67,6 +134,30 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
             update="string",
         ),
     ]
+    if grounded:
+        tools[0]["function"]["description"] = (
+            "Ordinary dialogue or a current job status from a supplied receipt. Historical decisions use answer_from_history."
+        )
+        tools += [
+            schema(
+                "answer_from_history",
+                "Answer a resolved historical question. Supply the reference to the supporting record, a short verbatim evidence quote, and the exact word or phrase in the latest operator message identifying the subject. Use an empty subject only to carry forward an operator-confirmed focus.",
+                source="string",
+                quote="string",
+                subject="string",
+                message="string",
+            ),
+            schema(
+                "clarify_subject",
+                "Ask one concise question naming the plausible alternatives. Do not select one for the operator.",
+                question="string",
+            ),
+            schema(
+                "history_unavailable",
+                "No matching authoritative record for the request in this scope. Give a short clarification or suggest switching to the intended company.",
+                message="string",
+            ),
+        ]
     if parked:
         select = schema(
             "select_thread",
@@ -113,13 +204,17 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
         if not isinstance(value, str) or not value.strip() or len(value) > 300:
             raise ValueError(f"Supply a short {key}.")
         if name == "recall_conversation":
-            if session.continuity:
-                return conversation_events.excerpts(session.continuity, query=value, budget=4000, sources=sources)
+            if grounded:
+                return json.dumps(search_scope(value), ensure_ascii=False)
             return history_view(history, "search " + value)[:4000]
+        if value in matches:
+            value = matches[value]["id"]
         if session.continuity:
             if value not in sources:
                 raise ValueError("Choose a source ID from the current excerpts.")
             return conversation_events.source(session.continuity, value)
+        if value in sources:
+            value = value.split("/")[0]
         if value.isdecimal():
             return history_view(history, value)[:4000]
         raise ValueError("Choose a turn number from recall.")
@@ -131,14 +226,26 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
             if fn["name"] in {"read_exchange", "acknowledge_correction"} and session.continuity:
                 if not sources:
                     continue
-                fn["parameters"]["properties"]["source"]["enum"] = sorted(sources)
+                fn["parameters"]["properties"]["source"]["enum"] = sorted(sources | set(matches)) if fn["name"] == "read_exchange" else sorted(sources)
+            if fn["name"] == "answer_from_history":
+                if not matches:
+                    continue
+                fn["parameters"]["properties"]["source"]["enum"] = list(matches)
             choices.append(tool)
         reply = request(prompt, choices)
         if reply is None:
             return "timeout", ""
         calls = reply.get("tool_calls") or []
         if not calls:
-            return "reply", reply
+            if not session.continuity or reply.get("reselect"):
+                return "reply", reply
+            prompt.append(
+                {
+                    "role": "user",
+                    "content": "Return your answer using one offered tool. For a past decision use answer_from_history with a supporting record; for multiple plausible subjects use clarify_subject.",
+                }
+            )
+            continue
         try:
             reads = {"recall_conversation", "read_exchange"}
             if len(calls) <= 4 and all(call["function"]["name"] in reads & offered for call in calls):
@@ -168,6 +275,66 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
                     raise ValueError(f"Supply a nonempty {key} of at most {limit} characters.")
                 return value.strip()
 
+            if name == "answer_from_history":
+                ref = field("source", 64)
+                if ref not in matches:
+                    raise ValueError("Choose an offered record reference.")
+                record = matches[ref]
+                source_text = (
+                    conversation_events.source(session.continuity, record["id"]).partition("\n")[2]
+                    if session.continuity
+                    else record["text"]
+                )
+                if field("quote", 500).casefold() not in source_text.casefold():
+                    raise ValueError("Quote the supporting source text verbatim.")
+                subject = args.get("subject")
+                if not isinstance(subject, str) or len(subject) > 200:
+                    raise ValueError("Supply the operator's identifying words.")
+                subject = subject.strip().casefold()
+                inherited = previous and previous["source"] == record["id"]
+                if subject:
+                    anchors = words(subject) & words(task) & words(record["text"])
+                    # A prior assistant recap can mention both alternatives. It cannot select either.
+                    alternatives = [
+                        words(other["text"])
+                        for other in matches.values()
+                        if other["topic"] != record["topic"] and other["author"] == "user"
+                    ]
+                    discriminating = any(
+                        len(token) > 1 and not any(token in other for other in alternatives) for token in anchors
+                    )
+                    if not anchors or (not discriminating and not inherited):
+                        raise ValueError(
+                            "Those words do not distinguish the intended subject. Use a more specific operator reference or ask which one."
+                        )
+                elif not inherited:
+                    raise ValueError(
+                        "There is no confirmed selection for this record. Identify the subject or ask which one."
+                    )
+                message = field("message", 32000)
+                if session.pending and subject:
+                    session.pending["subject_source"] = record["id"]
+                command = "source " + record["id"] if session.continuity else record["id"].split("/")[0]
+                return "reply", {
+                    "content": message + "\n\nSource · /history " + command,
+                    "finish_reason": "stop",
+                    "history_source": record["id"],
+                }
+            if name == "clarify_subject":
+                return "reply", {
+                    "content": field("question", 3000),
+                    "finish_reason": "stop",
+                    "clarification": True,
+                }
+            if name == "history_unavailable":
+                if not any(r["operation"] == "recall" for r in lookups):
+                    raise ValueError(
+                        "First run recall_conversation with the specific missing subject or identifier."
+                    )
+                message = field("message", 3000)
+                if session.continuity and turn_id:
+                    message += "\n\nSearch receipt · /history lookups " + turn_id
+                return "reply", {"content": message, "finish_reason": "stop", "history_checked": True}
             if name == "reply_to_user":
                 return "reply", {"content": field("message", 32000), "finish_reason": "stop"}
             if name == "use_workspace":
@@ -189,6 +356,12 @@ def choose(session, history, repo, task, chat, jobs, schema, request, *, sources
                 return "correction", (source, field("message", 32000))
         except (ValueError, KeyError, TypeError) as error:
             prompt.append({"role": "user", "content": f"The selection could not be applied. {error}"})
+    if session.continuity:
+        return "reply", {
+            "content": "Which subject should I look up? I haven’t verified an answer for this request.",
+            "finish_reason": "stop",
+            "unresolved": True,
+        }
     # Once the read budget is spent, give the model a real answer-only turn on the gathered evidence.
     prompt.append(
         {

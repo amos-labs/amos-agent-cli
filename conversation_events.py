@@ -35,6 +35,9 @@ def database(scope):
             "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, event TEXT, seq INTEGER, pending INTEGER)"
         )
         db.execute("CREATE INDEX IF NOT EXISTS event_amendments ON events(json_extract(event,'$.supersedes'))")
+        db.execute("""CREATE TABLE IF NOT EXISTS history_lookups(
+            turn_id TEXT, operation TEXT, query_hash TEXT, source_ids TEXT, checked_at INTEGER,
+            PRIMARY KEY(turn_id, operation, query_hash))""")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(id UNINDEXED,body)")
         if not metadata(db, "device"):
             with os.fdopen(
@@ -77,6 +80,17 @@ def put(db, event, seq=None, pending=False):
     if event["kind"] in {"forget", "forgotten"}:
         target = event.get("target") or key
         db.execute("DELETE FROM words WHERE id=?", (target,))
+        db.execute(
+            """DELETE FROM history_lookups WHERE turn_id=(
+            SELECT json_extract(event,'$.turn_id') FROM events WHERE id=?) OR EXISTS (
+            SELECT 1 FROM json_each(source_ids) WHERE value=?)""",
+            (target, target),
+        )
+        db.execute(
+            """DELETE FROM meta WHERE k LIKE 'subject:%' AND
+            (json_extract(v,'$.message')=? OR json_extract(v,'$.source')=?)""",
+            (target, target),
+        )
         db.execute(
             "UPDATE events SET event=json_remove(json_set(event,'$.kind','forgotten'),'$.text'),pending=0 WHERE id=?",
             (target,),
@@ -130,6 +144,17 @@ def capture(session, *, topic=None):
                     if prior:
                         event["supersedes"] = prior[0]
                 put(db, event, pending=bool(scope.get("origin")))
+                if (
+                    kind == "user"
+                    and user.get("subject_source")
+                    and _visible(db, user["subject_source"])
+                    and _visible(db, key)
+                ):
+                    set_meta(
+                        db,
+                        "subject:" + session.path.stem,
+                        json.dumps({"source": user["subject_source"], "message": key}),
+                    )
 
 
 def permitted(db):
@@ -137,6 +162,103 @@ def permitted(db):
         raise ValueError(
             "Company history is unavailable until the linked membership and deletion feed resynchronize."
         )
+
+
+def _visible(db, key):
+    row = db.execute(
+        """SELECT event FROM events WHERE id=? AND
+        json_extract(event,'$.kind') IN ('user','assistant')""",
+        (key,),
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def lookup_candidates(scope, query, *, window, turn_id=None, automatic=False):
+    """Search one permitted journal and return source records alongside the actual lookup receipt."""
+    from continuity_sync import open_scope
+
+    open_scope(scope)
+    with database(scope) as db:
+        permitted(db)
+        terms = list(dict.fromkeys(re.findall(r"\w+", query.casefold())))[:48]
+        expression = " OR ".join('"' + term + '"' for term in terms)
+        clear_after = int(metadata(db, "clear:" + window, 0)) if automatic else 0
+        rows = (
+            db.execute(
+                """SELECT event FROM words JOIN events ON words.id=events.id
+            WHERE words MATCH ? AND events.rowid>? ORDER BY rank,events.rowid DESC LIMIT 100""",
+                (expression, clear_after),
+            )
+            if terms
+            else ()
+        )
+        cards = {}
+        topics = {}
+        seen = set()
+        deferred = []
+
+        def add(e):
+            cards[e["event_id"]] = {
+                "id": e["event_id"],
+                "topic": e["topic_id"],
+                "author": e["kind"],
+                "text": e["text"][:550],
+                "supersedes": e.get("supersedes"),
+            }
+
+        for (raw,) in rows:
+            e = json.loads(raw)
+            topic = e["topic_id"]
+            identity = (topic, e["text"])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if topics.get(topic, 0) >= 3:
+                deferred.append(e)
+                continue
+            add(e)
+            topics[topic] = topics.get(topic, 0) + 1
+            if len(cards) == 12:
+                break
+        for e in deferred[: 12 - len(cards)]:
+            add(e)
+        subject = json.loads(metadata(db, "subject:" + window, "{}"))
+        previous = None
+        if subject:
+            anchor, selection = _visible(db, subject["source"]), _visible(db, subject["message"])
+            if anchor and selection:
+                add(anchor)
+                previous = {
+                    "source": anchor["event_id"],
+                    "subject_record": anchor["text"][:400],
+                    "operator_message": selection["text"][:400],
+                }
+        # Follow an explicit amendment even if the new wording shares no search terms.
+        for key in list(cards):
+            for (raw,) in db.execute(
+                """WITH RECURSIVE revised(id) AS (
+                SELECT ? UNION SELECT events.id FROM events JOIN revised
+                ON json_extract(events.event,'$.supersedes')=revised.id
+                WHERE json_extract(events.event,'$.kind') IN ('user','assistant'))
+                SELECT event FROM events JOIN revised ON events.id=revised.id WHERE events.id<>?
+                ORDER BY events.rowid DESC LIMIT 3""",
+                (key, key),
+            ):
+                add(json.loads(raw))
+        digest = hashlib.sha256(query.encode()).hexdigest()
+        operation = "candidate_search" if automatic else "recall"
+        if turn_id:
+            db.execute(
+                "INSERT OR REPLACE INTO history_lookups VALUES(?,?,?,?,?)",
+                (turn_id, operation, digest, json.dumps(list(cards)), int(time())),
+            )
+        return {
+            "scope": conversation_id(scope),
+            "operation": operation,
+            "query": query[:500],
+            "matches": list(cards.values()),
+            "last_user_selection": previous,
+        }
 
 
 def excerpts(
@@ -230,7 +352,7 @@ def excerpts(
                     amendment = json.loads(raw_amendment)
                     if sources is not None:
                         sources.add(amendment["event_id"])
-                    line = (f"Later amendment [{amendment['event_id']}] {amendment['text'][:550]}\n" + line)
+                    line = f"Later amendment [{amendment['event_id']}] {amendment['text'][:550]}\n" + line
             remaining = budget - sum(map(len, lines))
             if remaining < 80:
                 break
@@ -272,6 +394,7 @@ def excerpts(
 
 def clear(scope, window="home"):
     with database(scope) as db:
+        db.execute("DELETE FROM meta WHERE k=?", ("subject:" + window,))
         set_meta(db, "clear:" + window, db.execute("SELECT coalesce(max(rowid),0) FROM events").fetchone()[0])
 
 
@@ -328,6 +451,23 @@ def import_chat(destination, name):
             capture(legacy, topic="legacy:" + name)
             return len(legacy.history) // 2
     raise ValueError("No active or archived conversation with that name.")
+
+
+def lookup_receipts(scope, turn_id):
+    from continuity_sync import open_scope
+
+    open_scope(scope)
+    with database(scope) as db:
+        permitted(db)
+        rows = db.execute(
+            """SELECT operation, query_hash, source_ids, checked_at FROM history_lookups
+            WHERE turn_id=? ORDER BY checked_at, rowid""",
+            (turn_id,),
+        )
+        return [
+            {"operation": kind, "query_sha256": digest, "sources": json.loads(refs), "checked_at": stamp}
+            for kind, digest, refs, stamp in rows
+        ]
 
 
 def source(scope, event_id, offset=0):

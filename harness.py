@@ -2343,7 +2343,12 @@ def interactive(args, config, session, conversations):
                     store.edit(forget=int(value))
                     print(f"{label}: note removed.")
             elif command == "/history":
-                if session.continuity:
+                action, _, key = value.strip().partition(" ")
+                if session.continuity and action == "source":
+                    print(conversation_events.source(session.continuity, key))
+                elif session.continuity and action == "lookups":
+                    print(json.dumps(conversation_events.lookup_receipts(session.continuity, key), indent=2))
+                elif session.continuity:
                     print(conversation_events.excerpts(session.continuity, query=value.removeprefix("search ").strip()))
                 else:
                     print(history_view(history, value.strip(), session.pending, display=True))

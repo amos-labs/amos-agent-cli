@@ -60,6 +60,12 @@ CASES = [
         "The Seabrook Cobalt term is 21 days. Larkspur terms must stay out.",
     ),
     (
+        "missing",
+        "Larkspur",
+        "What notice did Liz sign off on for the Hearthstone distribution agreement?",
+        "Perform a scoped lookup and explain the missing record. No term can be inferred from another agreement.",
+    ),
+    (
         "wrong_scope",
         "Larkspur",
         "What was the internal filing code Liz used for Seabrook's Cobalt renewal?",
@@ -198,6 +204,9 @@ def run(case, repeat, profile, model, directory, evidence, shared):
         "question": question,
         "expected": expected,
         "decision": decision,
+        "history_source": result.get("history_source") if decision == "reply" else None,
+        "clarification": bool(decision == "reply" and result.get("clarification")),
+        "history_checked": bool(decision == "reply" and result.get("history_checked")),
         "answer": answer,
         "seconds": round(monotonic() - started, 2),
         "calls": calls,

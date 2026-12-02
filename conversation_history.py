@@ -61,9 +61,13 @@ def pending_index(history, pending):
 
 def record_exchange(history, repo, task, content, pending, *, unfinished, resume):
     user = {"role": "user", "content": f"Working directory: {repo}\n\n{task}"}
+    if pending and pending.get("subject_source"):
+        user["subject_source"] = pending["subject_source"]
     if pending and pending.get("supersedes"):
         user["supersedes"] = pending["supersedes"]
     answer = {"role": "assistant", "content": content}
+    if pending and pending.get("history_lookups"):
+        answer["history_lookups"] = pending["history_lookups"]
     index = pending_index(history, pending) if resume else None
     if pending and "turn_id" in pending:
         answer["turn_id"] = pending["turn_id"]
