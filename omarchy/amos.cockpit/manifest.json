@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1, "id": "amos.cockpit", "name": "AMOS Cockpit", "version": "1.0.0",
+  "author": "amos-labs", "description": "Continue a conversation and see workstation jobs",
+  "kinds": ["bar-widget"], "entryPoints": {"barWidget": "BarWidget.qml"},
+  "barWidget": {"displayName": "AMOS Cockpit", "description": "Workstation jobs and decisions", "category": "Tools", "allowMultiple": false, "defaultSection": "right"}
+}
