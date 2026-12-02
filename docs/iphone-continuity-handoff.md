@@ -247,14 +247,9 @@ Once approved in the browser, `amosd` on the workstation polls every ~5s, writes
    - When a decision opens (`pending`) or finishes (`result_verified` / `check_failed`), the platform sends an APNs Live Activity payload containing **only** the single word `"Blocked"` or `"Done"` and a timestamp.
    - **Privacy invariant:** Never place repo names, shell commands, patch digests, or company conversation text into Lock Screen / Live Activity / local notification payloads. Fetch authoritative details inside the app after unlock/activation.
 2. **WebSocket Refresh Hints & Polling:**
-   - On an active Companion **meeting** socket (`mode="meeting"` while capturing), the server emits:
-     ```json
-     { "type": "worker.decision_changed", "action_id": "<UUID>", "status": "pending | result_verified | check_failed" }
-     ```
-   - **Important implementation note:** `mode="conversation"` sockets stream `assistant_events` and do not currently emit `worker.decision_changed`. Therefore, while a user is viewing a conversation or waiting on an `approved` / `worker_received` card, iOS should:
-     1. Refresh on `scenePhase == .active` (app foreground / return from Safari),
-     2. Refresh when any APNs / Live Activity update arrives, and
-     3. Poll `GET /api/v1/worker-decisions/{action_id}` every **3–5 seconds** while an active card is in a non-terminal post-approval state (`approved`, `worker_received`, `action_applied`), backing off once terminal or backgrounded.
+   - A capturing meeting socket and a connected conversation socket both receive `worker.decision_changed` for the signed-in company and operator. The event carries `payload.action_id` and `payload.status`. Conversation hints use the ordinary live envelope with the conversation session ID and no replay sequence. A retried transition produces one hint.
+   - Treat hints as requests to fetch. On foreground entry (including return from the browser), on a hint, and every five seconds while active, refresh the whole decision inbox. The listing includes the authoritative status and specification for the visible card and discovers newly blocked workers. Pause polling in the background. Polling also covers missed hints, including when the socket is connected to another platform instance.
+   - Lincoln can test the opt-in client in [Companion PR 5](https://github.com/amos-labs/amos-companion/pull/5) with the backend in [platform PR 1349](https://github.com/amos-labs/amos-managed-platform/pull/1349). Enable **Coding → Worker decisions for this company**, keep a conversation open, block a fresh worker, approve the disposable database in the browser, and return to see the worker progress in the inbox. Repeat with a declined decision and check a second company cannot see either record. Verify lock-screen delivery on a physical iPhone.
 
 ---
 

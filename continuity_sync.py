@@ -6,6 +6,7 @@ import hashlib
 import os
 import secrets
 from time import time
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import coding_sync
@@ -14,6 +15,17 @@ import jobs
 import oauth
 from services import HTTPStatusError, request
 from session import state_directory, write_private_json
+
+
+def platform_origin(value):
+    # A deployment can explicitly pin one additional HTTPS staging service.
+    if value and value == os.environ.get("AMOS_CONTINUITY_STAGING_ORIGIN"):
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.hostname and parsed.username is None
+                and parsed.password is None and not parsed.path and not parsed.query and not parsed.fragment
+                and value == "https://" + parsed.netloc and not any(c.isspace() or c == chr(92) for c in value)):
+            return value
+    return coding_sync.origin(value)
 
 
 def configured():
@@ -46,6 +58,9 @@ def disconnect(scope=None):
 
 def token(origin, login=False, scope=None):
     if origin != coding_sync.PLATFORM:
+        platform_origin(origin)
+        if origin.startswith("https://"):
+            return os.environ["AMOS_CONTINUITY_STAGING_TOKEN"]
         return os.environ["AMOS_CONTINUITY_DEV_TOKEN"]
     profile = {
         "issuer": origin,
@@ -63,7 +78,7 @@ def token(origin, login=False, scope=None):
 
 
 def connect(origin):
-    base = coding_sync.origin(origin)
+    base = platform_origin(origin)
     headers = {"Authorization": "Bearer " + token(base, login=True)}
     identity, _ = request(base + "/api/v1/continuity/identity", headers=headers, timeout=10)
     scope = {"kind": "company", "origin": base, **{k: str(UUID(identity[k])) for k in ("tenant_id", "user_id")}}
@@ -280,7 +295,7 @@ def cycle_scope(scope):
     with coding_sync.sync_lock():
         if scope not in linked():
             return
-        base = coding_sync.origin(scope["origin"])
+        base = platform_origin(scope["origin"])
         try:
             try:
                 signed_in = token(base, scope=scope)

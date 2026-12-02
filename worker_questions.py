@@ -200,6 +200,27 @@ def inbox(entry=ENTRY):
         result["decisions"] = decisions
     return result
 
+def decision_review(owner, identifier, action):
+    from uuid import UUID
+    import coding_sync
+    import continuity_sync
+    import conversation_events
+
+    directory = jobs.owned_job(identifier, owner)
+    job = jobs.read_job(directory)
+    scope = job.get("continuity") or {}
+    if not scope.get("origin"):
+        raise ValueError("This decision belongs to a local worker.")
+    continuity_sync.open_scope(scope)
+    record = coding_sync.read_json(directory / "worker-decision-sync.json") or {}
+    spec = record.get("spec") or {}
+    if (not record.get("opened") or spec.get("action_id") != str(UUID(action))
+            or spec.get("job_id") != identifier or spec.get("conversation_id") != conversation_events.conversation_id(scope)):
+        raise ValueError("This decision has not been confirmed for the linked job and company.")
+    base = continuity_sync.platform_origin(scope["origin"])
+    return {"url": base + "/worker-decisions/" + spec["action_id"]}
+
+
 def decide(owner,identifier,action,choice):
     directory=jobs.owned_job(identifier,owner)
     job=jobs.read_job(directory)

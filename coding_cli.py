@@ -179,8 +179,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inbox", help="List outstanding worker questions and recent human answers.")
     decide=commands.add_parser("decide", help="Decide a local worker environment request.")
-    for field in ("owner","job","action"):
-        decide.add_argument("--"+field,required=True)
+    review = commands.add_parser("review-decision", help="Resolve a shared decision in its linked account.")
+    for sub in (decide, review):
+        for field in ("owner", "job", "action"):
+            sub.add_argument("--" + field, required=True)
     decide.add_argument("--choice",choices=("approve","decline"),required=True)
     answer = commands.add_parser("answer", help="Read the worker question answer from standard input.")
     for field in ("owner", "job", "question"):
@@ -215,6 +217,8 @@ def main(argv=None):
     try:
         if args.command == "inbox":
             result = worker_questions.inbox()
+        elif args.command == "review-decision":
+            result = worker_questions.decision_review(args.owner, args.job, args.action)
         elif args.command == "decide":
             result=worker_questions.decide(args.owner,args.job,args.action,args.choice)
         elif args.command == "answer":

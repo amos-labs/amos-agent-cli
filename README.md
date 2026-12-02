@@ -485,6 +485,8 @@ Use `/team` to list assignments and `/team ID` to inspect the objective, worktre
 
 Open **AMOS Desktop → Coding → Worker questions** to read a question and answer it. The same inbox shows recent human answers after reopening. The terminal accepts `/jobs answer JOB q1 TEXT`. A worker can mark a question as shared when the answer applies to everyone on this assignment. Identical shared questions require one answer, and workers receive those decisions on their next model turn. Other assignments and conversations keep their own decisions.
 
+A shared database decision opens on the platform linked to that job and account. To test against a separate HTTPS staging deployment, configure its exact origin in `AMOS_CONTINUITY_STAGING_ORIGIN` and its own credential in `AMOS_CONTINUITY_STAGING_TOKEN` for the harness and daemon, then use `/continuity connect ORIGIN`. Existing loopback development connections still use `AMOS_CONTINUITY_DEV_TOKEN`.
+
 The supervisor assembles both patches against their pinned commits and runs the operator's integration command in the read-only check sandbox. On a failed combined check it sends the failure evidence back to the affected worker, or to both workers if the output doesn't identify a checkout, for one correction round. Both the original verification and rework record survive. Completion requires a passing combined check and an affirmative review. The resulting checkouts and patches remain local for inspection and application.
 
 For machine-driven submission, save the following structure as a JSON file using your own checkout paths and check command.

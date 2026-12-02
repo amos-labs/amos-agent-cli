@@ -35,6 +35,34 @@ class InboxTest(unittest.TestCase):
                                      {"id": "q1", "text": "Which wire field name?", "shared": shared}], **fields})
         return identifier
 
+    def test_shared_decision_opens_only_original_linked_staging_job(self):
+        from uuid import uuid4
+        import continuity_sync as sync
+        import conversation_events as events
+        from session import state_directory, write_private_json
+
+        base = "https://staging.example"
+        self.enterContext(patch.dict(os.environ, AMOS_CONTINUITY_STAGING_ORIGIN=base))
+        scope = {"kind": "company", "origin": base, "tenant_id": str(uuid4()), "user_id": str(uuid4())}
+        job = self.worker(continuity=scope)
+        action = uuid4()
+        ledger = jobs.job_directory(job) / "worker-decision-sync.json"
+        memberships = state_directory() / "continuity-memberships.json"
+        write_private_json(memberships, [scope])
+        spec = {"job_id": job, "action_id": str(action), "conversation_id": events.conversation_id(scope)}
+        write_private_json(ledger, {"spec": spec, "opened": True})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(coding_cli.main(["review-decision", "--owner", "room", "--job", job, "--action", action.hex]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"url": base + "/worker-decisions/" + str(action)})
+        with self.assertRaises(ValueError):
+            worker_questions.decision_review("room", job, uuid4().hex)
+        write_private_json(memberships, [])
+        with self.assertRaises(ValueError):
+            worker_questions.decision_review("room", job, action.hex)
+        with self.assertRaises(ValueError):
+            sync.platform_origin("https://other.example")
+
     def test_one_answer_fans_out_after_reopen_and_preserves_scope(self):
         first, second = self.worker(), self.worker()
         other, elsewhere, local = self.worker(owner="other"), self.worker(assignment="other"), self.worker(shared=False)
