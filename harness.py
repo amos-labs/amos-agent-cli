@@ -1779,6 +1779,8 @@ def interactive(args, config, session, conversations):
                     target = conversations.enter(name, remember=True)
                     if not target.continuity and (target.history or target.pending):
                         raise ValueError("The destination contains an existing unscoped conversation.")
+                    if not target.repo and not session.continuity:
+                        target.repo = str(args.repo)
                     target.continuity = scope
                     target.mode = "orchestrator"
                     target.save()

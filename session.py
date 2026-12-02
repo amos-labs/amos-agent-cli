@@ -343,7 +343,7 @@ class Conversations:
                     raise
                 # Each open window owns its drafts and checkpoints. Both read the same event feed.
                 target = next_guard.enter_context(Session.open("window-" + uuid4().hex))
-                for field in ("continuity", "workspaces", "mode", "last_agent", "agent_models", "base_model",
+                for field in ("continuity", "repo", "workspaces", "mode", "last_agent", "agent_models", "base_model",
                               "custom_agents", "agent_settings", "planner", "thinking_effort", "verification_level"):
                     setattr(target, field, deepcopy(getattr(source, field)))
                 target.save()

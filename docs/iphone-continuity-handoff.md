@@ -212,8 +212,12 @@ All `/api/v1/continuity/*` and `/api/v1/worker-decisions*` responses return `Cac
 2. **Fetch a single decision card:**
    `GET /api/v1/worker-decisions/{action_id}` → returns `{"spec": { ... }, "status": "..."}` (`404` if unknown).
    - **Note on patch data:** `spec` intentionally carries `base` (commit SHA) and `patch_sha256` (digest of saved `changes.patch`) plus exact `checks`—it does **not** carry raw diff source text unless the job was separately uploaded to `/api/v1/coding-jobs/{job_id}` via `--share-patch`. Render the company, `job_id`, short `base` SHA, `patch_sha256` fingerprint, expiration countdown, and exact `checks` commands.
-3. **Human Approval Ceremony (Trusted Browser Origin Only):**
-   - There is **intentionally no mobile JSON POST endpoint to approve a worker decision**. Notification taps, WebSocket frames, and browser dismissals grant zero authority.
+3. **Approve or decline by voice on the signed-in phone** (Lincoln owns the app implementation).
+   - Fetch the pending card in the active company and conversation. Read back its company, job, precise action and checks. Wait for a deliberate answer to that readback. Interruption, an ambiguous answer, changing companies, or a different decision on screen cancels that prompt. Offer the browser action below as a fallback.
+   - On an affirmative or negative answer, POST to `/api/v1/worker-decisions/{action_id}/challenge` with the pinned headers, the OAuth access token bound to the installation key, and `{"choice":"approved","binding":"<spec.binding>"}` (or `declined`). The response contains `message`, `challenge`, and integer Unix `until`. Lifetime is at most 120 seconds and ends sooner if the decision expires.
+   - Validate the returned UTF-8 message against the reviewed card and signed-in account. Its eight newline-separated lines have no trailing newline: `AMOS-WORKER-DECISION-V1`, `tenant_id=…`, `user_id=…`, `installation_id=…` (server membership installation UUID), `action_id=…`, `binding=…`, `choice=…`, `until=…`. Sign the exact bytes with the enrolled Ed25519 key. Use base64url without padding for the signature.
+   - POST `{choice,binding,until,challenge,signature}` to `/api/v1/worker-decisions/{action_id}/choice` using the same pinned grant. On success read back the returned status. On timeout or conflict re-fetch the card before speaking. A via-voice approval grants the displayed isolated database check. Report its result when the workstation posts its receipt.
+   - Enable hands-free decisions once in Companion settings. Generate a worker-only Ed25519 key under `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Use the existing `.userPresence` installation key at setup to sign a worker-key certificate. `GET /api/v1/continuity/identity` returns the OAuth membership’s `approval_installation_id`. The certificate message has seven newline-separated UTF-8 lines with no trailing newline: `AMOS-ISOLATED-POSTGRES-VOICE-KEY-V1`, `tenant_id=…`, `user_id=…`, `installation_id=…`, `public_key=…`, `issued_at=…`, `expires_at=…`. Use lowercase canonical UUIDs, base64url without padding for key/signature, and integer Unix seconds with a maximum 30-day lifetime. Scope local keys by platform and membership. On a deliberate spoken choice sign the decision message with this worker key, and include `voice_key: {public_key, issued_at, expires_at, signature}` alongside the choice. Here the nested signature is the installation’s signature on the certificate. Disable hands-free by deleting the worker key and certificate. The existing general approval key keeps its Keychain protection. OAuth access tokens alone cannot submit a choice.
    - When `status == "pending"` and the user taps **Review & Decide**, open the system browser / Safari session on the trusted AMOS web origin:
      `https://app.amoslabs.com/worker-decisions/{action_id}` (or `<configured_web_origin>/worker-decisions/{action_id}` in staging).
    - That page authenticates the operator's `amos_session` web cookie (redirecting to `/login?next=/worker-decisions/{action_id}` if needed) and renders a 120-second HMAC-signed form (**Approve** / **Decline**) bound to `(tenant_id, user_id, action_id, binding, choice, until)`.
@@ -224,7 +228,7 @@ All `/api/v1/continuity/*` and `/api/v1/worker-decisions*` responses return `Cac
 
 ## 4. Decision Lifecycle & Phone Display Mapping
 
-Once approved in the browser, `amosd` on the workstation polls every ~5s, writes `approved-action.json`, posts `worker_received`, launches `--replay-checks` in an ephemeral Bubblewrap PostgreSQL sandbox without invoking any model edits, and posts terminal verification receipts:
+Once the signed phone or browser choice commits, `amosd` on the workstation polls every ~5s, writes `approved-action.json`, posts `worker_received`, launches `--replay-checks` in an ephemeral Bubblewrap PostgreSQL sandbox without invoking any model edits, and posts terminal verification receipts:
 
 | Server `status` | iPhone Badge / Copy | Terminal / Final? |
 | --- | --- | --- |
@@ -288,17 +292,31 @@ Partition local SQLite storage strictly by `(origin, tenant_id, user_id, convers
      - Status pill mapped from §4
      - Company, `job_id`, `stage`, and worker `summary`
      - `base` commit (first 12 hex), `patch_sha256` (first 12 hex + copy full digest), `expires_at` relative timer, and monospaced `checks` list
-     - Primary CTA when `status == "pending"`: **Review on AMOS Web** → opens `https://app.amoslabs.com/worker-decisions/{action_id}` in Safari, then auto-refreshes on return.
+     - Offer spoken review for a pending card. **Review on AMOS Web** opens the selected platform origin in Safari and refreshes on return.
 
 ---
 
 ## 8. End-to-End Setup & Device Acceptance Matrix
 
 ### Workstation & Platform Setup
-1. Apply `migrations/20261202000000_operator_continuity.sql` and deploy `amos-managed-platform`.
+1. Apply the operator continuity and worker guidance migrations through the staging platform release.
 2. Ensure the test company has the hosted Assistant entitlement enabled (`AMOS__ASSISTANT__ENABLED=true` / tenant allowlist).
 3. In `amos-agent-cli`, run `/continuity connect` to link the company (and `/continuity personal` / `/continuity company <TENANT_UUID>` to switch streams). Restart `amosd` (`systemctl --user restart amosd.service`) so CLI and `amosd` share the single `~/.local/state/amos-agent-cli` directory.
 4. Ensure PostgreSQL server binaries (`initdb`, `pg_ctl`, `postgres`) exist at `/usr/bin` or `~/.local/share/amos-agent-cli/runtimes/postgresql/bin`, and leave `AMOS_ALLOW_TEST_POSTGRES` **unset** so Rails/Postgres checks trigger `awaiting_decision` (`isolated_postgres`). (For standalone `agent coding start` jobs, pass `--sync-decisions`.)
+
+### Workstation revision contract
+
+Send the user's instruction as an ordinary linked conversation turn. The hosted model chooses whether the person is asking for status or requesting a change. A change uses `steer_workstation_job` with the job and device IDs from the report. The platform attaches the user's actual words. A queued receipt means AMOS has saved the request for the workstation. Received means the existing worker has accepted it into its input queue. A closed receipt means the worker finished accepting guidance first. Confirm changes to the draft from the resulting artifact. On a lost phone connection, resume the session from the last received sequence and fetch history before offering a fresh send. The existing voice upload has no idempotent resend contract.
+
+### Repeat the local transport proof
+
+With the CLI and platform checked out, point the platform integration suite at its usual disposable PostgreSQL and Valkey databases. Run this from `amos-managed-platform`:
+
+```sh
+AMOS_HANDOFF_CLI="$(cd ../amos-agent-cli && pwd)" cargo test --test integration_tests continuity::continuity_workstation_handoff -- --exact --ignored --test-threads=1
+```
+
+The test creates a temporary Git repository, launches the ordinary CLI and its detached editing worker, syncs through the daemon's scoped sync routine, sends conversation turns over an authenticated WebSocket, disconnects during a reply and resumes from the server cursor. It checks the Tuesday draft, the risks edit, and that the desk receives one copy of the revision and acknowledgment. Both model responses are scripted. Microphone capture, speech recognition, spoken reply latency and the unlocked iPhone signing experience are covered by the device run below.
 
 ### Primary release test — leave the desk and continue the work by voice
 
@@ -306,10 +324,10 @@ Partition local SQLite storage strictly by `(origin, tenant_id, user_id, convers
 
 1. **At the desk**, start a real background job on a test project. Give AMOS a detail unique to this run, then correct it in a second turn. For example, ask for a handoff draft for Friday, change it to Tuesday, and tell AMOS to keep it as a draft. Record the job ID privately for comparison. Leave the job running and walk away.
 2. **In a parked car**, take the physical iPhone off Wi-Fi and open Companion on cellular, signed in to the same company. From its ordinary conversation screen, say **“Where were we, and what’s still running?”** Give it no recap, project name, job ID, or hint about Tuesday. AMOS should identify the work, recall the corrected deadline and draft constraint, and report the actual worker state. If status is stale, it should say when it last heard from the workstation.
-3. **Continue the same work.** Say **“Add a short risks section to that draft.”** Let AMOS acknowledge the instruction. Check that it reaches the intended work item once and that the draft reflects it. If a worker needs approval during the run, handle it and return to the conversation. The original assignment and the spoken change should both survive.
+3. **Continue the same work.** Say **“Add a short risks section to that draft.”** Let AMOS acknowledge the instruction. Check that it reaches the intended work item once and that the draft reflects it. Exercise a pending isolated database check in this run. Let AMOS read the scope and checks, approve by voice, then verify the phone reports the workstation receipt. Record any Keychain prompt or tap needed. The original assignment and the spoken change should both survive.
 4. **Back at the desk**, reopen the original conversation and ask **“What did I change from the phone?”** Verify the voice instruction and reply appear once, the same job is traceable, and the draft has the risks section and Tuesday deadline. Compare the result with the worker’s actual output.
 
-Record the app build, desktop entry point, platform SHA, shared conversation ID, job ID, and elapsed time from asking on cellular to hearing the first useful answer. Capture the actual spoken reply and final draft using synthetic data. Repeat the phone step after a brief network loss and verify reconnection preserves the exchange without duplicating work. Mark this test pending until someone runs it on the device. A simulator pass, a visible transcript, or a working approval card alone covers only part of this scenario.
+Astra owns the CLI, daemon, platform, Desktop, Omarchy and website. The broader rollout waits for Lincoln’s cellular run. Record the app build, desktop entry point, platform SHA, shared conversation ID, job ID, and elapsed time from asking on cellular to hearing the first useful answer. Capture the actual spoken reply and final draft using synthetic data. Repeat the phone step after a brief network loss and verify reconnection preserves the exchange without duplicating work. Mark this test pending until someone runs it on the device. A simulator pass, a visible transcript, or a working approval card alone covers only part of this scenario.
 
 ### Acceptance Cases (Record App Build, Platform SHA, `conversation_id`, and `action_id`)
 1. **Offline Workstation Approval & Deferred Replay:** Start a Rails/Postgres job from the scoped terminal until it hits `awaiting_decision`. Close the terminal **and** stop `amosd` (simulating sleeping laptop). Open iPhone → verify card shows `Needs your decision`. Approve in Safari → return to app → verify card stays `Approved — waiting for workstation` (never falsely claims completion). Start `amosd` → within ~5–10s observe `worker_received` → `action_applied` → `result_verified` (or `check_failed`) with identical check exit codes on both phone and terminal (`/jobs ID`).

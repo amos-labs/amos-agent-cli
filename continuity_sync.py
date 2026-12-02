@@ -128,6 +128,7 @@ def sync_events(scope, api):
             raise ValueError("Conversation acknowledgment mismatch.")
         with events.database(scope) as db:
             db.execute("UPDATE events SET seq=?,pending=0 WHERE id=?", (ack["seq"], event["event_id"]))
+    return batch.get("worker_guidance_version") == 1
 
 
 def proofs(job):
@@ -137,7 +138,7 @@ def proofs(job):
     ]
 
 
-def send_job_report(directory, job, device, api):
+def send_job_report(directory, job, device, api, *, guidance_enabled):
     path = directory / "worker-report-sync.json"
     saved = coding_sync.read_json(path) or {"key": secrets.token_hex(32), "revision": 0}
     report = {
@@ -150,15 +151,27 @@ def send_job_report(directory, job, device, api):
         "summary": (job.get("detail") or job.get("progress") or "")[:480],
         "checks": proofs(job),
     }
+    if guidance_enabled:
+        report["title"] = " ".join((job.get("task") or "").split())[:160]
+        report["accepts_guidance"] = job["status"] in {"running", "queued"}
     digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
     if saved.get("digest") != digest:
         saved.update(digest=digest, revision=saved["revision"] + 1, sent=False)
         write_private_json(path, saved)
-    if not saved.get("sent"):
+    if not saved.get("sent") or report.get("accepts_guidance"):
         ack = api("/continuity/jobs", {**report, "revision": saved["revision"]}, saved["key"])
         if ack.get("revision") != saved["revision"]:
             raise ValueError("Worker report acknowledgment mismatch.")
-        saved["sent"] = True
+        for item in ack.get("guidance", []):
+            identifier = str(UUID(item["instruction_id"]))
+            try:
+                jobs.steer_job(directory, item["text"], instruction_id=identifier)
+                state = "received"
+            except jobs.GuidanceClosed:
+                state = "closed"
+            receipt = {field: report[field] for field in ("conversation_id", "device_id", "job_id")}
+            api(f"/continuity/job-guidance/{identifier}/receipt", {**receipt, "state": state}, saved["key"])
+        saved["sent"] = len(ack.get("guidance", [])) < 32
         write_private_json(path, saved)
 
 
@@ -314,7 +327,7 @@ def cycle_scope(scope):
                 extras = {"X-AMOS-Worker-Key": key} if key else {}
                 return request(base + "/api/v1" + path, data, headers | extras, timeout=8)[0]
 
-            sync_events(scope, api)
+            guidance_enabled = sync_events(scope, api)
             sync_events({**scope, "kind": "personal"}, api)
             with events.database(scope) as db:
                 device = events.metadata(db, "device")
@@ -323,7 +336,7 @@ def cycle_scope(scope):
                 try:
                     job = jobs.read_job(path.parent)
                     if job.get("continuity") in (scope, {**scope, "kind": "personal"}):
-                        send_job_report(path.parent, job, device, api)
+                        send_job_report(path.parent, job, device, api, guidance_enabled=guidance_enabled)
                         sync_job(scope, path.parent, job, api, device)
                 except HTTPStatusError as exc:
                     if exc.status in (401, 403):
