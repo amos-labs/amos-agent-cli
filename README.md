@@ -659,6 +659,12 @@ on a control from the latest read. The same page stays available for follow-up
 questions until you leave the CLI conversation. Web tasks use these page tools
 even when you change desktop focus. Sites can still restrict automated access.
 
+For a direct PDF or PDF attachment, `browser_read(page_number=3)` extracts text
+from that numbered page and uses OCR when it has no text layer. The browser
+keeps a temporary copy for subsequent reads. `browser_save_pdf(path="letter.pdf")`
+saves the same bytes to a new file in the current workspace when requested.
+Opening or reading alone leaves the workspace unchanged.
+
 Home Qwen on AMOS accepts images. `browser_screen` sends the current viewport
 as an image and `browser_click_at` uses its pixel coordinates. For native apps,
 `desktop_open` launches a Wayland app on a headless Sway display with its own

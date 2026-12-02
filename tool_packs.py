@@ -46,6 +46,7 @@ PACK_TOOLS = {
     "browser": frozenset({
         "browser_open",
         "browser_read",
+        "browser_save_pdf",
         "browser_action",
         "browser_screen",
         "browser_click_at",

@@ -363,6 +363,26 @@ def process(args, root, timeout=20, *, env=None):
         return status, text
 
 
+def read_pdf_pages(file, start_line, line_count):
+    code, result = process(["pdftotext", "-f", str(start_line),
+                            "-l", str(start_line + min(line_count, 8) - 1), str(file), "-"], file.parent)
+    if code:
+        raise ValueError(result)
+    if result.strip():
+        return result
+    with tempfile.TemporaryDirectory() as temporary:
+        image = str(Path(temporary) / "page")
+        code, detail = process(["pdftoppm", "-f", str(start_line), "-l", str(start_line),
+                                "-scale-to", "2400", "-png", "-singlefile",
+                                str(file), image], file.parent)
+        if code:
+            raise ValueError(detail)
+        code, result = process(["tesseract", image + ".png", "stdout"], file.parent, timeout=30)
+        if code:
+            raise ValueError(result)
+    return f"OCR for PDF page {start_line}:\n" + result
+
+
 def schema(name, description, /, **properties):
     return {"type": "function", "function": {
         "name": name, "description": description,
@@ -535,23 +555,7 @@ class Workspace:
                                     "A bash cd applies to that command only. Use the checkout-qualified path.")
         extension = file.suffix.lower()
         if extension == ".pdf":
-            code, result = process(["pdftotext", "-f", str(start_line),
-                                    "-l", str(start_line + min(line_count, 8) - 1), str(file), "-"], self.root)
-            if code:
-                raise ValueError(result)
-            if result.strip():
-                return result
-            with tempfile.TemporaryDirectory() as temporary:
-                image = str(Path(temporary) / "page")
-                code, detail = process(["pdftoppm", "-f", str(start_line), "-l", str(start_line),
-                                        "-scale-to", "2400", "-png", "-singlefile",
-                                        str(file), image], self.root)
-                if code:
-                    raise ValueError(detail)
-                code, result = process(["tesseract", image + ".png", "stdout"], self.root, timeout=30)
-                if code:
-                    raise ValueError(result)
-            return f"OCR for PDF page {start_line}:\n" + result
+            return read_pdf_pages(file, start_line, line_count)
         offset = start_line - 1
         total_known = True
         if extension == ".docx":
@@ -3150,12 +3154,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     if allow_browser:
         browser = getattr(args, "browser_page", None)
         if browser is None:
-            browser = BrowserPage()
+            browser = BrowserPage(read_pdf_pages)
             atexit.register(browser.close)
             args.browser_page = browser
         add(browser.browser_open, "Open an HTTP(S) URL in the agent's isolated Chromium browser. Web tasks start here.", url="string")
-        add(browser.browser_read, "Read the current URL, title and accessible page content with actionable refs. Optional text query and character offset.", offset="integer", query="string")
+        add(browser.browser_read, "Read the current URL, title and accessible page content with actionable refs. For PDFs, read a numbered page (default 1). Optional text query and character offset within the result.", offset="integer", query="string", page_number="integer")
         registered["browser_read"][1]["function"]["parameters"]["required"] = []
+        def browser_save_pdf(path):
+            destination = ws.path(path)
+            return browser.save_pdf(destination)
+
+        add(browser_save_pdf, "Save the open PDF to a new .pdf file in the current workspace when requested.", path="string")
         add(browser.browser_action, "Act on the current page: click a ref, fill a ref with text, press a key on a ref, select a label, or scroll up/down.", action="string", ref="string", value="string")
         registered["browser_action"][1]["function"]["parameters"]["required"] = ["action"]
         if vision:
@@ -4690,7 +4699,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     if allow_browser:
         instructions += (
             "\nFor web research use browser_open, browser_read, browser_action and (when available) browser_screen. "
-            "All browser tools operate on one isolated page. Do not inspect the user's desktop or personal tabs "
+            "Read a PDF with browser_read(page_number=...). Use browser_save_pdf for a requested copy. All browser tools operate on one isolated page. Do not inspect the user's desktop or personal tabs "
             "for web tasks. Verify the URL and evidence on that page before reporting price, stock or store. "
             "When a browser or native window handle expires after restart, reopen the URL with browser_open if "
             "the user wants browsing. A failed inspection only describes that handle. When stock is unverified, "
