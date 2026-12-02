@@ -855,3 +855,13 @@ Use `/jobs steer ID TEXT` or `/jobs cancel ID` while a worker is queued or waiti
 The orchestrator can consult a frontier model when the evidence leaves a specific question open. Select `/coach sol` for the signed-in Codex CLI or `/coach opus` for AWS Bedrock using the current AWS credentials and region. Each consultation displays the exact four-field brief for approval. Qwen owns the next check. Select `/coach off` to disable it. The coach starts off and is available in interactive, non-private orchestrator turns.
 
 Use `/skills` to find the bundled guides for mission replacement, support and ticket handoffs, prospect suppression, reconciliation, account switches, quote PDFs and sourced training packets. The mission preview reads the current AMOS inventory. A list at the platform limit of 100 cannot establish completeness.
+
+
+## Omarchy cockpit
+
+With the AMOS Desktop binary and the `amos-coding-agent` launcher installed, run
+`python3 omarchy/install.py` from this checkout inside Omarchy. It uses the existing
+user-level `amosd` service and adds the AMOS widget to the bar. Click to see
+active jobs and decisions or to continue in the terminal. Right-click to open AMOS Desktop.
+The installer binds Super+Alt+A when that shortcut is available. The widget shows
+a stale supervisor as offline and reads the owner's private status file.

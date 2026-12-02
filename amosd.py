@@ -36,6 +36,42 @@ def daemon_status_path():
     return company_brain.state_directory() / "amosd_status.json"
 
 
+def cockpit_status_path():
+    override = os.environ.get("AMOS_STATE_DIR")
+    if override:
+        return Path(override).expanduser() / "cockpit_status.json"
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return root / "amos" / "cockpit_status.json"
+
+
+def cockpit_snapshot(records, scope, *, now, synced, failed, max_age):
+    active = blocked = pending = 0
+    items = []
+    for job in records:
+        if job.get("private") or job.get("continuity") != scope:
+            continue
+        state = job.get("status")
+        if state == "awaiting_decision":
+            pending += 1
+        elif state in jobs.ACTIVE:
+            active += 1
+        elif state in {"blocked", "stalled", "awaiting_answer", "interrupted", "awaiting_approval"}:
+            if max_age and now - (job.get("updated") or 0) > max_age:
+                continue
+            blocked += 1
+        else:
+            continue
+        items.append({"job_id": str(job.get("id", ""))[:12], "stage": state,
+                      "label": str(job.get("title") or job.get("task") or "Worker")[:100]})
+    items.sort(key=lambda i: (i["stage"] != "awaiting_decision", i["job_id"]))
+    return {"schema_version": 1, "updated_at": now, "daemon_pid": os.getpid(),
+            "active_scope": scope.get("kind", "company") if scope else "local",
+            "tenant_id": scope.get("tenant_id") if scope else None,
+            "continuity": "local" if not scope else "offline" if failed else "linked" if synced else "connecting",
+            "running_jobs": active, "blocked_jobs": blocked, "pending_decisions": pending,
+            "items": items[:12]}
+
+
 def daemon_token_path():
     return company_brain.state_directory() / "amosd.token"
 
@@ -104,13 +140,15 @@ def save_routines(items):
 
 
 def notify_desktop(title, body, *, urgent=False):
-    """Best-effort desktop notification via notify-send on Omarchy/Linux."""
-    if not shutil.which("notify-send") or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+    """Deliver a short notification through the desktop session."""
+    omarchy = shutil.which("omarchy-notification-send")
+    program = omarchy or shutil.which("notify-send")
+    if not program or not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         return False
     urgency = "critical" if urgent else "normal"
     try:
         subprocess.run(
-            ["notify-send", "-u", urgency, "-a", "AMOS", title[:120], body[:300]],
+            [program, "-u", urgency, "--app-name", "AMOS", title[:120], body[:300]],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False,
         )
         return True
@@ -235,13 +273,17 @@ class Supervisor:
         self._tick_lock = threading.Lock()
         self.sync_thread = None
         self.sync_error = None
+        self.last_synced_scope = None
+        self.cockpit = {}
         self.ticks = 0
         self.last_tick = 0.0
 
     def _sync_continuity(self):
         import continuity_sync
         try:
+            scope = continuity_sync.configured()
             continuity_sync.cycle()
+            self.last_synced_scope = scope
             self.sync_error = None
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.sync_error = type(error).__name__
@@ -317,7 +359,7 @@ class Supervisor:
             pass
         return active_ids
 
-    def _watch_jobs(self, *, now=None):
+    def _watch_jobs(self, *, now=None, records=None):
         current = time() if now is None else float(now)
         notified = []
         active_dag_jobs = self._active_dag_job_ids()
@@ -326,7 +368,7 @@ class Supervisor:
         for item in existing_open:
             if item["source"] == "amosd:job_watchdog" and item.get("ref_id"):
                 watchdog_open_by_ref.setdefault(item["ref_id"], []).append(item)
-        for job in scan_all_jobs():
+        for index, job in enumerate(scan_all_jobs() if records is None else records):
             jid = job.get("id")
             status = job.get("status")
             if not jid or not status:
@@ -358,8 +400,10 @@ class Supervisor:
                 status = job["status"]
             if (status == "running" and job.get("heartbeat")
                     and current - job["heartbeat"]["updated_at"] > 90):
-                status = "stalled"
+                status = job["status"] = "stalled"
                 job["detail"] = "Worker still owns its lock but has stopped sending heartbeats. Last progress: " + job["heartbeat"].get("progress","")
+            if records is not None:
+                records[index] = job
             if status in {"completed", "cancelled", "failed"}:
                 for open_item in watchdog_open_by_ref.get(jid, ()):
                     try:
@@ -386,7 +430,7 @@ class Supervisor:
                 )
                 if not already_open:
                     if self.enable_desktop_notify:
-                        notify_desktop(title, detail, urgent=True)
+                        notify_desktop("AMOS needs your attention", "Open the worker inbox to review.", urgent=True)
                     notified.append((jid, status))
         return notified
 
@@ -402,7 +446,8 @@ class Supervisor:
                     if continuity_sync.configured() and (not self.sync_thread or not self.sync_thread.is_alive()):
                         self.sync_thread = threading.Thread(target=self._sync_continuity, daemon=True)
                         self.sync_thread.start()
-                    watched = self._watch_jobs(now=current)
+                    records = scan_all_jobs()
+                    watched = self._watch_jobs(now=current, records=records)
                     dags = self.dags.tick_all(
                         dispatcher=self.dispatcher, poll_job=self._poll_job, now=current, trace_path=trace_path
                     )
@@ -420,6 +465,15 @@ class Supervisor:
                         "routines_ran": routines,
                         "job_alerts": len(watched), "continuity_error": self.sync_error,
                     }
+                    scope = continuity_sync.configured()
+                    snapshot = cockpit_snapshot(records, scope, now=current, synced=self.last_synced_scope == scope,
+                                                failed=self.sync_error,
+                                                max_age=self.watchdog_max_age_seconds)
+                    cockpit_file = cockpit_status_path()
+                    cockpit_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    model_router.write_private_json(cockpit_file, snapshot, newline=True)
+                    self.cockpit = {k: snapshot[k] for k in ("running_jobs", "blocked_jobs", "pending_decisions", "continuity")}
+                    status.update(self.cockpit)
                     status_path = daemon_status_path()
                     status_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     model_router.write_private_json(status_path, status, newline=True)
@@ -606,6 +660,7 @@ def start_control_server(supervisor, *, port=0, token=None):
             try:
                 if path == "/status":
                     self._send_json(200, {
+                        **supervisor.cockpit,
                         "ticks": supervisor.ticks,
                         "last_tick": supervisor.last_tick,
                         "open_inbox": len(supervisor.brain.list_inbox(status="open")),
