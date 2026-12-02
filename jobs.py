@@ -527,7 +527,9 @@ def run_worker(directory, lock_fd, execute):
             wait_for_dependencies(directory, job)
             with execution_slot(directory, job):
                 check_cancel(directory)
-                save_job(directory, job, status="running", worker_pid=os.getpid(), attempts=job.get("attempts", 0) + 1)
+                pid = os.getpid()
+                save_job(directory, job, status="running", worker_pid=pid,
+                         guidance_consumer_pid=pid, attempts=job.get("attempts", 0) + 1)
                 from worker_recovery import heartbeat
                 with heartbeat(directory, job):
                     result = execute(directory, job)

@@ -56,6 +56,19 @@ class ContinuityTests(unittest.TestCase):
         self.assertNotIn("seeded preview", events.excerpts(self.scope, context=True, window=other.path.stem))
         self.assertIn("seeded preview", events.excerpts(self.scope, context=True, window=first.path.stem))
 
+    def test_workstation_offers_remote_guidance_only_after_compatible_worker_starts(self):
+        directory = self.root / "job"
+        directory.mkdir()
+        job = {"id":"0123456789ab", "status":"running", "worker_pid":20, "continuity":self.scope}
+        reports = []
+        def api(path, report, key):
+            reports.append(report)
+            return {"revision": report["revision"]}
+        for capability, expected in [(None, False), (19, False), (20, True)]:
+            job["guidance_consumer_pid"] = capability
+            sync.send_job_report(directory, job, "device", api, guidance_enabled=True)
+            self.assertEqual(reports[-1]["accepts_guidance"], expected)
+
     def test_guidance_receipt_retry_after_worker_closes_preserves_local_updates(self):
         directory = self.root / "work"
         directory.mkdir()

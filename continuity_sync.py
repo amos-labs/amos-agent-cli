@@ -153,7 +153,9 @@ def send_job_report(directory, job, device, api, *, guidance_enabled):
     }
     if guidance_enabled:
         report["title"] = " ".join((job.get("task") or "").split())[:160]
-        report["accepts_guidance"] = job["status"] in {"running", "queued"}
+        # An already-running older worker understands only plain-text guidance records.
+        report["accepts_guidance"] = (job["status"] == "running" and bool(job.get("worker_pid"))
+                                      and job.get("guidance_consumer_pid") == job["worker_pid"])
     digest = hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
     if saved.get("digest") != digest:
         saved.update(digest=digest, revision=saved["revision"] + 1, sent=False)
