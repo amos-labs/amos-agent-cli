@@ -285,6 +285,12 @@ def guidance(directory):
     return [record["text"] if isinstance(record, dict) else record for record in _guidance_records(directory)]
 
 
+def accepts_remote_guidance(job):
+    # Processes started on an older harness read only plain-text guidance records.
+    return (job["status"] == "running" and bool(job.get("worker_pid"))
+            and job.get("guidance_consumer_pid") == job["worker_pid"])
+
+
 def steer_job(directory, message, *, instruction_id=None):
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 4000:
         raise ValueError("Provide a correction of 1–4000 characters.")
@@ -297,6 +303,8 @@ def steer_job(directory, message, *, instruction_id=None):
                         raise ValueError("The instruction ID already has different text.")
                     return index
         job = inspect_job(directory)
+        if instruction_id is not None and not accepts_remote_guidance(job):
+            raise GuidanceClosed("The worker is no longer accepting remote guidance.")
         if job["status"] not in {"queued", "running"} or (directory / "finishing").exists():
             raise GuidanceClosed("This job is no longer accepting guidance.")
         updates.append(message.strip() if instruction_id is None else {"id": instruction_id, "text": message.strip()})

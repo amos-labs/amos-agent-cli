@@ -73,7 +73,7 @@ class ContinuityTests(unittest.TestCase):
         directory = self.root / "work"
         directory.mkdir()
         identifier = str(uuid4())
-        with patch.object(jobs, "inspect_job", return_value={"status":"running"}):
+        with patch.object(jobs, "inspect_job", return_value={"status":"running","worker_pid":20,"guidance_consumer_pid":20}):
             jobs.steer_job(directory, "Keep the Tuesday deadline.")
             jobs.steer_job(directory, "Add risks.", instruction_id=identifier)
             jobs.steer_job(directory, "Keep it a draft.")
