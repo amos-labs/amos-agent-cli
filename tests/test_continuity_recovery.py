@@ -474,3 +474,286 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual((folder / "changes.patch").read_bytes(), data)
         with self.assertRaises(ValueError):
             recovery.replay(folder, {**job, "patch_sha256": "a" * 64}, harness.process)
+
+    def test_coding_stream_identity_resolution_and_legacy_fallback(self):
+        company_id = events.conversation_id(self.scope)
+        personal_id = events.conversation_id({**self.scope, "kind": "personal"})
+        coding_id = events.conversation_id({**self.scope, "kind": "coding"})
+        self.assertEqual(len({company_id, personal_id, coding_id}), 3)
+
+        full_identity = {
+            "tenant_id": self.scope["tenant_id"],
+            "user_id": self.scope["user_id"],
+            "company_conversation_id": company_id,
+            "personal_conversation_id": personal_id,
+            "coding_conversation_id": coding_id,
+        }
+        streams = sync.resolve_identity_streams(full_identity, self.scope)
+        self.assertEqual(
+            streams,
+            {"company": company_id, "personal": personal_id, "coding": coding_id},
+        )
+
+        # Older servers omit coding_conversation_id or return null.
+        for legacy in (
+            {
+                "tenant_id": self.scope["tenant_id"],
+                "user_id": self.scope["user_id"],
+                "company_conversation_id": company_id,
+                "personal_conversation_id": personal_id,
+            },
+            {**full_identity, "coding_conversation_id": None},
+            {**full_identity, "coding_conversation_id": ""},
+        ):
+            legacy_streams = sync.resolve_identity_streams(legacy, self.scope)
+            self.assertEqual(legacy_streams, {"company": company_id, "personal": personal_id})
+            self.assertNotIn("coding", legacy_streams)
+
+        with self.assertRaises(ValueError):
+            sync.resolve_identity_streams({**full_identity, "coding_conversation_id": "not-a-uuid"}, self.scope)
+
+    def test_cycle_scope_and_amosd_sync_coding_stream_journal_and_jobs(self):
+        from urllib.parse import parse_qs, urlparse
+        import amosd
+        import company_brain
+        import dag_runner
+
+        coding_scope = {**self.scope, "kind": "coding"}
+        company_id = events.conversation_id(self.scope)
+        personal_id = events.conversation_id({**self.scope, "kind": "personal"})
+        coding_id = events.conversation_id(coding_scope)
+
+        # Queue a local pending event in the coding journal.
+        with events.database(coding_scope) as db:
+            local_event = events.event_for(db, coding_scope, "desk", "user", "Ship the coding stream PR.")
+            events.put(db, local_event, pending=True)
+
+        # Create a worker job scoped to the coding stream.
+        job_dir = jobs.job_directory("c0d100000001")
+        job_dir.mkdir(parents=True)
+        jobs.save_job(
+            job_dir,
+            {
+                "id": "c0d100000001",
+                "owner": "coding-window",
+                "status": "partial",
+                "phase": "testing",
+                "detail": "Running coding stream tests",
+                "task": "Verify coding continuity",
+                "continuity": coding_scope,
+            },
+        )
+
+        remote_coding_event = {
+            "event_id": str(uuid4()),
+            "conversation_id": coding_id,
+            "device_id": str(uuid4()),
+            "topic_id": "desktop",
+            "kind": "assistant",
+            "text": "Desktop coding stream sees the terminal worker.",
+            "target": None,
+            "turn_id": uuid4().hex,
+            "created_at": 1700000000,
+        }
+        remote_events = {company_id: [], personal_id: [], coding_id: [(1, remote_coding_event)]}
+        posted_events = []
+        posted_jobs = []
+        queried_job_feeds = []
+
+        def fake_request(url, data=None, headers=None, timeout=8):
+            parsed = urlparse(url)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/api/v1/continuity/identity":
+                return (
+                    {
+                        "tenant_id": self.scope["tenant_id"],
+                        "user_id": self.scope["user_id"],
+                        "company_conversation_id": company_id,
+                        "personal_conversation_id": personal_id,
+                        "coding_conversation_id": coding_id,
+                    },
+                    {},
+                )
+            if parsed.path == "/api/v1/continuity/events" and data is None:
+                conv = qs["conversation_id"][0]
+                after = int(qs["after"][0])
+                batch = [{"seq": seq, "event": ev} for seq, ev in remote_events.get(conv, []) if seq > after]
+                return ({"more": False, "events": batch, "worker_guidance_version": 1}, {})
+            if parsed.path == "/api/v1/continuity/events" and data is not None:
+                posted_events.append(data)
+                conv = data["conversation_id"]
+                seq = len(remote_events.setdefault(conv, [])) + 1
+                remote_events[conv].append((seq, data))
+                return ({"seq": seq, "event_id": data["event_id"]}, {})
+            if parsed.path == "/api/v1/continuity/jobs" and data is not None:
+                posted_jobs.append(data)
+                return ({"revision": data["revision"], "guidance": []}, {})
+            if parsed.path == "/api/v1/continuity/jobs" and data is None:
+                conv = qs["conversation_id"][0]
+                queried_job_feeds.append(conv)
+                feed = [{"job_id": j["job_id"], "status": j["status"]} for j in posted_jobs if j["conversation_id"] == conv]
+                return ({"jobs": feed}, {})
+            if parsed.path == "/api/v1/worker-decisions":
+                return ({"decisions": []}, {})
+            raise AssertionError(f"Unexpected request: {url}")
+
+        with patch.dict(os.environ, {"AMOS_CONTINUITY_DEV_TOKEN": "dev-token"}), \
+             patch.object(sync, "request", side_effect=fake_request):
+            brain = company_brain.CompanyBrain()
+            dags = dag_runner.DAGStore(brain=brain)
+            sup = amosd.Supervisor(brain=brain, dags=dags)
+            sup.tick(now=1000.0)
+            self.assertIsNotNone(sup.sync_thread)
+            sup.sync_thread.join(timeout=5.0)
+            self.assertFalse(sup.sync_thread.is_alive())
+            self.assertIsNone(sup.sync_error)
+            self.assertEqual(sup.last_synced_streams, ["company", "personal", "coding"])
+            status = sup.tick(now=1005.0)
+            if sup.sync_thread:
+                sup.sync_thread.join(timeout=5.0)
+            self.assertEqual(status["continuity_streams"], ["company", "personal", "coding"])
+
+        # Local pending coding event was pushed and acknowledged.
+        self.assertEqual(len(posted_events), 1)
+        self.assertEqual(posted_events[0]["conversation_id"], coding_id)
+        self.assertEqual(posted_events[0]["event_id"], local_event["event_id"])
+        with events.database(coding_scope) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE pending=1").fetchone()[0], 0)
+            work = json.loads(events.metadata(db, "work", "{}"))
+            self.assertEqual(work["worker_reports"], [{"job_id": "c0d100000001", "status": "partial"}])
+
+        # Remote coding event was pulled into the coding journal only (isolated from company & personal).
+        self.assertIn("Desktop coding stream sees the terminal worker.", events.excerpts(coding_scope, query="Desktop"))
+        self.assertNotIn("Desktop coding stream", events.excerpts(self.scope, query="Desktop"))
+        self.assertNotIn("Desktop coding stream", events.excerpts({**self.scope, "kind": "personal"}, query="Desktop"))
+        self.assertEqual(len(posted_jobs), 1)
+        self.assertEqual(posted_jobs[0]["conversation_id"], coding_id)
+        self.assertIn(coding_id, queried_job_feeds)
+
+    def test_cycle_scope_gracefully_skips_coding_on_legacy_server(self):
+        from urllib.parse import parse_qs, urlparse
+        from services import HTTPStatusError
+
+        company_id = events.conversation_id(self.scope)
+        personal_id = events.conversation_id({**self.scope, "kind": "personal"})
+        coding_id = events.conversation_id({**self.scope, "kind": "coding"})
+        queried_conversations = []
+
+        def legacy_request(url, data=None, headers=None, timeout=8):
+            parsed = urlparse(url)
+            qs = parse_qs(parsed.query)
+            if parsed.path == "/api/v1/continuity/identity":
+                return (
+                    {
+                        "tenant_id": self.scope["tenant_id"],
+                        "user_id": self.scope["user_id"],
+                        "company_conversation_id": company_id,
+                        "personal_conversation_id": personal_id,
+                    },
+                    {},
+                )
+            if parsed.path == "/api/v1/continuity/events":
+                conv = qs["conversation_id"][0]
+                if conv == coding_id:
+                    raise HTTPStatusError(403, "Forbidden", "")
+                queried_conversations.append(conv)
+                return ({"more": False, "events": [], "worker_guidance_version": 1}, {})
+            if parsed.path == "/api/v1/continuity/jobs":
+                conv = qs["conversation_id"][0]
+                if conv == coding_id:
+                    raise HTTPStatusError(403, "Forbidden", "")
+                queried_conversations.append(conv)
+                return ({"jobs": []}, {})
+            if parsed.path == "/api/v1/worker-decisions":
+                return ({"decisions": []}, {})
+            raise AssertionError(f"Unexpected request: {url}")
+
+        with patch.dict(os.environ, {"AMOS_CONTINUITY_DEV_TOKEN": "dev-token"}), \
+             patch.object(sync, "request", side_effect=legacy_request):
+            synced = sync.cycle_scope(self.scope)
+
+        self.assertEqual(synced, ["company", "personal"])
+        self.assertNotIn(coding_id, queried_conversations)
+        self.assertIn(company_id, queried_conversations)
+        self.assertIn(personal_id, queried_conversations)
+        # Company and personal remain healthy and not marked unavailable.
+        with events.database(self.scope) as db:
+            self.assertEqual(events.metadata(db, "unavailable"), "")
+
+    def test_harness_continuity_coding_command_linked_and_local(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        import io
+        from types import SimpleNamespace
+        import harness
+
+        self.assertIn("personal|coding|connect|company|off", harness.HELP)
+
+        def make_args(session_name):
+            return SimpleNamespace(
+                repo=self.root,
+                session=session_name,
+                agent="orchestrator",
+                provider="amos-local",
+                model="test-model",
+                profiles=str(self.root / "providers.json"),
+                planner=None,
+                planner_model=None,
+                mcp=[],
+                check=[],
+                mail=False,
+                private=False,
+                resume_on_start=False,
+                keep_awake=False,
+                base=None,
+                github=None,
+                web=False,
+                log=SimpleNamespace(exit_reason=None),
+            )
+
+        config = {"profiles": {"amos-local": {"model": "test-model"}}, "routing": {}}
+
+        # 1) Linked installation: /continuity coding creates and enters continuous-<coding_id>
+        conversations = Conversations()
+        self.addCleanup(lambda: conversations.guard.close())
+        default_session = conversations.enter("default", remember=True)
+        inputs = iter(["/continuity coding"])
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(harness, "prompt_reader", return_value=lambda *a, **kw: next(inputs)), \
+             redirect_stdout(out), redirect_stderr(err):
+            switched = harness.interactive(make_args("default"), config, default_session, conversations)
+
+        expected_coding_scope = {**self.scope, "kind": "coding"}
+        expected_name = "continuous-" + events.conversation_id(expected_coding_scope)
+        self.assertIsInstance(switched, Session)
+        self.assertEqual(switched.path.stem, expected_name)
+        self.assertEqual(switched.continuity, expected_coding_scope)
+        self.assertEqual(switched.mode, "orchestrator")
+        self.assertEqual(harness.continuity_label(expected_coding_scope), f"coding:{self.scope['tenant_id']}")
+        self.assertEqual(harness.continuity_label(self.scope), self.scope["tenant_id"])
+
+        # Re-entering the switched coding session displays the coding scope banner and exits cleanly.
+        inputs_exit = iter(["/continuity bogus", "/exit"])
+        out2, err2 = io.StringIO(), io.StringIO()
+        with patch.object(harness, "prompt_reader", return_value=lambda *a, **kw: next(inputs_exit)), \
+             redirect_stdout(out2), redirect_stderr(err2):
+            rc = harness.interactive(make_args(expected_name), config, switched, conversations)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"Conversation scope · coding:{self.scope['tenant_id']}", out2.getvalue())
+        self.assertIn("Use /continuity personal, coding, connect, company, or off.", err2.getvalue())
+
+        # 2) Unlinked installation: /continuity coding creates local coding stream.
+        (self.root / "continuity-link.json").unlink()
+        local_conversations = Conversations()
+        self.addCleanup(lambda: local_conversations.guard.close())
+        fresh = local_conversations.enter("fresh", remember=True)
+        inputs_local = iter(["/continuity coding"])
+        with patch.object(harness, "prompt_reader", return_value=lambda *a, **kw: next(inputs_local)), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            local_switched = harness.interactive(make_args("fresh"), config, fresh, local_conversations)
+        self.assertIsInstance(local_switched, Session)
+        self.assertEqual(local_switched.continuity, {"kind": "coding"})
+        self.assertEqual(
+            local_switched.path.stem,
+            "continuous-" + events.conversation_id({"kind": "coding"}),
+        )
+        self.assertEqual(harness.continuity_label(local_switched.continuity), "coding")

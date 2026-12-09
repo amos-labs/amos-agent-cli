@@ -274,6 +274,7 @@ class Supervisor:
         self.sync_thread = None
         self.sync_error = None
         self.last_synced_scope = None
+        self.last_synced_streams = []
         self.cockpit = {}
         self.ticks = 0
         self.last_tick = 0.0
@@ -282,8 +283,9 @@ class Supervisor:
         import continuity_sync
         try:
             scope = continuity_sync.configured()
-            continuity_sync.cycle()
+            synced = continuity_sync.cycle()
             self.last_synced_scope = scope
+            self.last_synced_streams = list(synced) if synced else []
             self.sync_error = None
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             self.sync_error = type(error).__name__
@@ -464,6 +466,7 @@ class Supervisor:
                         "offline_mode": model_router.effective_routing({}).get("offline_mode", False),
                         "routines_ran": routines,
                         "job_alerts": len(watched), "continuity_error": self.sync_error,
+                        "continuity_streams": list(self.last_synced_streams),
                     }
                     scope = continuity_sync.configured()
                     snapshot = cockpit_snapshot(records, scope, now=current, synced=self.last_synced_scope == scope,
@@ -666,6 +669,7 @@ def start_control_server(supervisor, *, port=0, token=None):
                         "open_inbox": len(supervisor.brain.list_inbox(status="open")),
                         "active_dags": len(supervisor.dags.list_dags(active_only=True)),
                         "routing": model_router.load_routing_overrides(),
+                        "continuity_streams": list(supervisor.last_synced_streams),
                     })
                 elif path == "/inbox":
                     raw_status = (query.get("status", ["open"])[0] or "open").strip().lower()
