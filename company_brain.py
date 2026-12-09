@@ -492,6 +492,51 @@ class CompanyBrain:
             )
         return "\n".join(lines)
 
+    def sync_portfolio_inbox(self, portfolio):
+        """Ingest live cross-business pending approvals into the local Decision Inbox (deduplicated)."""
+        added = 0
+        for biz in portfolio.get("businesses") or ():
+            tenant_id = str(biz.get("tenant_id") or "")
+            tenant_name = str(biz.get("tenant_name") or biz.get("slug") or tenant_id)
+            for item in biz.get("pending_approvals") or ():
+                ref = str(item.get("id") or "")
+                verb = str(item.get("verb") or "pending_operation")
+                before = len(self.list_inbox(status="open", tenant_id=tenant_id, limit=200))
+                self.enqueue_decision(
+                    source="amos-platform",
+                    kind="approval",
+                    priority="urgent",
+                    title=f"[{tenant_name}] Approve {verb}",
+                    detail=f"Requested at {item.get('requested_at', '')} (tenant {tenant_id})",
+                    tenant_id=tenant_id,
+                    ref_id=ref,
+                    deduplicate=True,
+                )
+                after = len(self.list_inbox(status="open", tenant_id=tenant_id, limit=200))
+                if after > before:
+                    added += 1
+        return added
+
+
+def format_portfolio_summary(portfolio):
+    """Render GET /api/v1/auth/portfolio/inbox into a concise operator summary."""
+    total_biz = int(portfolio.get("total_businesses") or 0)
+    total_pending = int(portfolio.get("total_pending_approvals") or 0)
+    total_rev_cents = int(portfolio.get("total_revenue_30d_cents") or 0)
+    lines = [
+        f"=== AMOS Portfolio ({total_biz} businesses · ${total_rev_cents / 100:,.2f} 30d · {total_pending} pending approvals) ==="
+    ]
+    for biz in portfolio.get("businesses") or ():
+        name = biz.get("tenant_name") or biz.get("slug") or biz.get("tenant_id")
+        rev = int(biz.get("revenue_30d_cents") or 0) / 100.0
+        conv = int(biz.get("conversions_30d") or 0)
+        sites = int(biz.get("published_sites_count") or 0)
+        pending = int(biz.get("pending_approvals_count") or 0)
+        lines.append(
+            f"  - {name} ({biz.get('slug', '')}) · ${rev:,.2f} ({conv} conv) · {sites} sites · {pending} pending [{biz.get('tenant_id', '')}]"
+        )
+    return "\n".join(lines)
+
 
 def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provider="", model="",
                           task="", energy_spent=0, verifier_outcome="unverified", checks=(),

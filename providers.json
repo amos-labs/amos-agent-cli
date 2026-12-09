@@ -153,7 +153,18 @@
       "scopes": [
         "app:read",
         "data:read",
-        "receipts:read"
+        "data:write",
+        "receipts:read",
+        "sites:read",
+        "sites:write",
+        "merchant:read",
+        "merchant:write",
+        "domains:read",
+        "domains:write",
+        "marketing:read",
+        "marketing:write",
+        "email:read",
+        "email:manage"
       ],
       "discovery": "amos"
     },

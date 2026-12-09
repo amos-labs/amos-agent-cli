@@ -76,6 +76,7 @@ import coding_verification
 from source_audit import SourceAudit
 from terminal import MarkdownOutput, agent_prompt, answer_heading, model_choices, paint, prompt_reader
 from terminal import status as terminal_status
+import oauth
 from oauth import load_token, login
 
 HERE = Path(__file__).resolve().parent
@@ -2083,22 +2084,60 @@ def interactive(args, config, session, conversations):
                 brain = company_brain.CompanyBrain()
                 sub, _, rest = value.partition(" ")
                 rest = rest.strip()
+                amos_profile = config.get("mcp", {}).get("amos")
                 if not sub or sub == "brief":
                     print(brain.format_brief())
                 elif sub == "switch":
                     if not rest:
                         raise ValueError("Use /company switch TENANT_ID (or /company switch off).")
-                    brain.set_active_company("" if rest == "off" else rest)
+                    target_tid = "" if rest == "off" else rest
+                    if target_tid and amos_profile:
+                        try:
+                            oauth.switch_tenant("amos", amos_profile, target_tid)
+                            print(f"Switched live AMOS OAuth token to {target_tid}.")
+                        except ValueError as error:
+                            print(f"Live OAuth switch skipped ({error}); updating local context only.")
+                    brain.set_active_company(target_tid)
                     print(f"Active company context: {brain.active_company() or 'all/none'}")
+                elif sub == "create":
+                    if not rest:
+                        raise ValueError("Use /company create \"Company Name\" [slug].")
+                    if not amos_profile:
+                        raise ValueError("AMOS MCP profile is not configured in providers.json.")
+                    parts = shlex.split(rest)
+                    org_name = parts[0]
+                    slug = parts[1] if len(parts) > 1 else None
+                    created = oauth.create_tenant("amos", amos_profile, org_name, slug=slug, switch=True)
+                    new_tid = str(created.get("tenant_id") or "")
+                    if new_tid:
+                        brain.set_active_company(new_tid)
+                    print(f"Created company '{org_name}' (slug={created.get('tenant_slug', '')}, tenant_id={new_tid}) and switched active context.")
+                elif sub == "portfolio":
+                    if not amos_profile:
+                        raise ValueError("AMOS MCP profile is not configured in providers.json.")
+                    portfolio = oauth.portfolio_inbox("amos", amos_profile)
+                    print(company_brain.format_portfolio_summary(portfolio))
                 elif sub == "list":
-                    companies = brain.list_companies(include_expired=True)
-                    if not companies:
-                        print("No cached companies yet. Connect AMOS MCP or store a signed offline cache.")
-                    for comp in companies:
-                        status = "EXPIRED" if comp["expired"] else "valid read-only"
-                        print(f"  {comp['tenant_id']}  {comp['company_name']} ({comp['role']}) · {status}")
+                    live_shown = False
+                    if amos_profile:
+                        try:
+                            live = oauth.list_tenants("amos", amos_profile)
+                            current_tid = str(live.get("current_tenant_id") or "")
+                            for comp in live.get("tenants") or ():
+                                marker = "*" if str(comp.get("tenant_id")) == current_tid else " "
+                                print(f"  {marker} {comp.get('tenant_id')}  {comp.get('tenant_name')} ({comp.get('role')}) · slug={comp.get('tenant_slug')}")
+                            live_shown = True
+                        except ValueError:
+                            live_shown = False
+                    if not live_shown:
+                        companies = brain.list_companies(include_expired=True)
+                        if not companies:
+                            print("No cached companies yet. Connect AMOS MCP or store a signed offline cache.")
+                        for comp in companies:
+                            status = "EXPIRED" if comp["expired"] else "valid read-only"
+                            print(f"  {comp['tenant_id']}  {comp['company_name']} ({comp['role']}) · {status}")
                 else:
-                    raise ValueError("Use /company [brief|list|switch TENANT_ID].")
+                    raise ValueError("Use /company [brief|list|portfolio|switch TENANT_ID|create NAME [SLUG]].")
             elif command == "/inbox":
                 brain = company_brain.CompanyBrain()
                 sub, _, rest = value.partition(" ")
@@ -2111,6 +2150,14 @@ def interactive(args, config, session, conversations):
                         print(f"  [{item['priority'].upper():<6}] {item['id']} ({item['source']}/{item['kind']}) {item['title']}")
                         if item["detail"]:
                             print(f"           {item['detail'][:160]}")
+                elif sub == "sync":
+                    amos_profile = config.get("mcp", {}).get("amos")
+                    if not amos_profile:
+                        raise ValueError("AMOS MCP profile is not configured in providers.json.")
+                    portfolio = oauth.portfolio_inbox("amos", amos_profile)
+                    added = brain.sync_portfolio_inbox(portfolio)
+                    print(company_brain.format_portfolio_summary(portfolio))
+                    print(f"Synced {added} new pending approval(s) into local Decision Inbox.")
                 elif sub == "resolve":
                     item_id, _, resolution = rest.partition(" ")
                     if not item_id or not resolution.strip():
@@ -2118,7 +2165,7 @@ def interactive(args, config, session, conversations):
                     brain.resolve_decision(item_id.strip(), resolution.strip())
                     print(f"Resolved inbox decision {item_id.strip()}.")
                 else:
-                    raise ValueError("Use /inbox [list|resolve ITEM_ID RESOLUTION].")
+                    raise ValueError("Use /inbox [list|sync|resolve ITEM_ID RESOLUTION].")
             elif command == "/initiatives":
                 brain = company_brain.CompanyBrain()
                 sub, _, rest = value.partition(" ")
@@ -4890,10 +4937,25 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 return json.dumps(cached, ensure_ascii=False)
             if action == "search_memory":
                 return json.dumps(brain.search_memories(query, scope=f"company:{tenant_id}" if tenant_id else None), ensure_ascii=False)
+            if action == "portfolio":
+                amos_profile = config.get("mcp", {}).get("amos")
+                if not amos_profile:
+                    raise ValueError("AMOS MCP profile is not configured in providers.json.")
+                portfolio = oauth.portfolio_inbox("amos", amos_profile)
+                brain.sync_portfolio_inbox(portfolio)
+                return json.dumps(portfolio, ensure_ascii=False)
             if action == "switch":
+                amos_profile = config.get("mcp", {}).get("amos")
+                live_note = ""
+                if tenant_id and amos_profile:
+                    try:
+                        oauth.switch_tenant("amos", amos_profile, tenant_id)
+                        live_note = " (live OAuth token rotated)"
+                    except ValueError as error:
+                        live_note = f" (local only: {error})"
                 brain.set_active_company(tenant_id)
-                return f"Active company context set to {brain.active_company() or 'all/none'}."
-            raise ValueError("Use action: brief, list, cache, search_memory, or switch.")
+                return f"Active company context set to {brain.active_company() or 'all/none'}{live_note}."
+            raise ValueError("Use action: brief, list, portfolio, cache, search_memory, or switch.")
 
         add(company_context, "Inspect cross-company executive brief, read-only cached company snapshots, "
             "or company-scoped FTS5 memory.", action="string", tenant_id="string", query="string")
