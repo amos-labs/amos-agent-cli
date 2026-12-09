@@ -144,3 +144,69 @@ def login(name, profile):
     })
     store(name, token, client_id)
     print(f"Signed in to {name}.")
+
+
+def _issuer_base(profile):
+    issuer = (profile.get("issuer") or "").rstrip("/")
+    if not issuer:
+        raise ValueError("MCP profile does not declare an OAuth issuer.")
+    return issuer
+
+
+def _auth_headers(name, profile):
+    return {"Authorization": f"Bearer {load_token(name, profile)}"}
+
+
+def list_tenants(name, profile):
+    """Fetch every company/micro-business the signed-in identity belongs to."""
+    url = _issuer_base(profile) + "/oauth/tenants"
+    body, _ = oauth_request("list tenants", url, None, _auth_headers(name, profile))
+    return body
+
+
+def switch_tenant(name, profile, tenant_id):
+    """Rotate the live OAuth bearer token to a different company under the same identity."""
+    tenant_id = (tenant_id or "").strip()
+    if not tenant_id:
+        raise ValueError("tenant_id is required to switch companies.")
+    url = _issuer_base(profile) + "/oauth/switch-tenant"
+    switched, _ = oauth_request(
+        "switch tenant",
+        url,
+        {"tenant_id": tenant_id},
+        _auth_headers(name, profile),
+    )
+    if not switched.get("access_token") or switched.get("token_type", "").lower() != "bearer":
+        raise ValueError("OAuth tenant switch did not return a bearer access token.")
+    path = token_file(name)
+    client_id = ""
+    if path.is_file():
+        stored = json.loads(path.read_text())
+        client_id = stored.get("client_id", "")
+        if not switched.get("refresh_token") and stored.get("token", {}).get("refresh_token"):
+            switched["refresh_token"] = stored["token"]["refresh_token"]
+    store(name, switched, client_id)
+    return switched
+
+
+def create_tenant(name, profile, organization_name, *, slug=None, switch=True):
+    """Self-serve create a new micro-business company under the signed-in identity."""
+    org = (organization_name or "").strip()
+    if not org:
+        raise ValueError("organization_name is required.")
+    payload = {"organization_name": org}
+    if slug and slug.strip():
+        payload["slug"] = slug.strip()
+    url = _issuer_base(profile) + "/api/v1/auth/tenants"
+    created, _ = oauth_request("create tenant", url, payload, _auth_headers(name, profile))
+    new_tenant_id = created.get("tenant_id")
+    if switch and new_tenant_id:
+        switch_tenant(name, profile, str(new_tenant_id))
+    return created
+
+
+def portfolio_inbox(name, profile):
+    """Fetch cross-business pending approvals, 30d revenue, and published site counts."""
+    url = _issuer_base(profile) + "/api/v1/auth/portfolio/inbox"
+    body, _ = oauth_request("portfolio inbox", url, None, _auth_headers(name, profile))
+    return body
