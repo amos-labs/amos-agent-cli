@@ -868,7 +868,7 @@ def main():
 
 
 HELP = """Type a request to chat with the model.
-  /continuity personal|connect|company|off   Choose a continuing scope
+  /continuity personal|coding|connect|company|off   Choose a continuing scope
   /clear, /forget EVENT_ID|all   Clear working context or remove saved scoped messages
   /queue [TEXT]         List saved prompts or add a follow-up for later
   /queue next|run ID|remove ID   Run the oldest, choose one or remove one
@@ -1559,6 +1559,14 @@ def prompt_queue(session, value, *, repo=None):
     return None
 
 
+def continuity_label(scope):
+    kind = scope.get("kind") or "company"
+    tenant = scope.get("tenant_id")
+    if kind == "company":
+        return tenant or "company"
+    return f"{kind}:{tenant}" if tenant else kind
+
+
 def interactive(args, config, session, conversations):
     persistent_session = session
     args.private = args.mail or getattr(args, "private", False)
@@ -1569,7 +1577,7 @@ def interactive(args, config, session, conversations):
         session.waiting_turns = []
     if session.continuity:
         continuity_sync.open_scope(session.continuity)
-        print(f"Conversation scope · {session.continuity.get('tenant_id', 'personal')}")
+        print(f"Conversation scope · {continuity_label(session.continuity)}")
     history = session.history
     session.repo = str(args.repo)
     if args.planner:
@@ -1673,7 +1681,7 @@ def interactive(args, config, session, conversations):
                     terminal_status(f"{pending['stop_detail']} Continue with a fresh budget? "
                                     f"[yes / longer ({LONG_BUDGET_MULTIPLIER}×) / no] · unlimited removes the step cap", "warning")
                 line = prompt(agent_prompt(session.mode, args.provider, args.repo.name or "/",
-                                           (session.continuity.get("tenant_id") or "personal") if session.continuity else args.session),
+                                           continuity_label(session.continuity) if session.continuity else args.session),
                               current_model(args, config), args.repo).strip()
         except EOFError:
             args.log.exit_reason = "input_eof"
@@ -1771,10 +1779,16 @@ def interactive(args, config, session, conversations):
                              if extra.strip() else continuity_sync.configured())
                     if not scope:
                         raise ValueError("Use /continuity connect to link this installation.")
-                elif option == "personal":
-                    scope = {**(session.continuity or continuity_sync.configured() or {}), "kind": "personal"}
+                elif option in ("personal", "coding"):
+                    if extra.strip():
+                        base = next((s for s in continuity_sync.linked() if s["tenant_id"]==extra.strip()),None)
+                        if not base:
+                            raise ValueError("Use /continuity connect to link this installation.")
+                    else:
+                        base = session.continuity or continuity_sync.configured() or {}
+                    scope = {**base, "kind": option}
                 else:
-                    raise ValueError("Use /continuity personal, connect, company, or off.")
+                    raise ValueError("Use /continuity personal, coding, connect, company, or off.")
                 name = "continuous-" + conversation_events.conversation_id(scope)
                 if scope != session.continuity:
                     target = conversations.enter(name, remember=True)
@@ -3812,7 +3826,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     jobs.owned_job(identifier, args.session)
                     if not sys.stdin.isatty():
                         raise ValueError(f"Confirm this instruction in the terminal with /jobs steer {identifier} TEXT.")
-                    print(f"Send guidance to job {identifier} in {session.continuity.get('tenant_id') or 'personal'}?\n"
+                    print(f"Send guidance to job {identifier} in {continuity_label(session.continuity)}?\n"
                           + json.dumps(message, ensure_ascii=True))
                     if turn_input.confirm("Type the job ID to send, or press Enter to cancel: ").strip() != identifier:
                         return "Guidance cancelled."

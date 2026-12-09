@@ -16,6 +16,51 @@ import oauth
 from services import HTTPStatusError, request
 from session import state_directory, write_private_json
 
+STREAMS = ("company", "personal", "coding")
+STREAM_IDENTITY_KEYS = {
+    "company": "company_conversation_id",
+    "personal": "personal_conversation_id",
+    "coding": "coding_conversation_id",
+}
+
+
+def resolve_identity_streams(identity, scope):
+    """Resolve supported stream kinds to conversation UUIDs from /api/v1/continuity/identity.
+
+    Always includes 'company' and 'personal'. Includes 'coding' only when the server
+    returns a non-empty 'coding_conversation_id' (older servers omit that key).
+    """
+    if not isinstance(identity, dict):
+        raise ValueError("Invalid continuity identity payload.")
+    same_owner = all(
+        identity.get(field) is None or str(UUID(identity[field])) == scope[field]
+        for field in ("tenant_id", "user_id")
+        if field in scope
+    )
+    if not same_owner:
+        return {
+            kind: events.conversation_id({**scope, "kind": kind})
+            for kind in ("company", "personal")
+        }
+    streams = {}
+    for kind in ("company", "personal"):
+        raw = identity.get(STREAM_IDENTITY_KEYS[kind])
+        streams[kind] = str(UUID(raw)) if raw else events.conversation_id({**scope, "kind": kind})
+    raw_coding = identity.get(STREAM_IDENTITY_KEYS["coding"])
+    if raw_coding:
+        streams["coding"] = str(UUID(raw_coding))
+    return streams
+
+
+def _mark_unavailable(scope, reason):
+    folder = state_directory() / "continuity"
+    for kind in STREAMS:
+        view = {**scope, "kind": kind}
+        if kind == "coding" and not (folder / (events.conversation_id(view) + ".sqlite3")).exists():
+            continue
+        with events.database(view) as db:
+            events.set_meta(db, "unavailable", reason)
+
 
 def platform_origin(value):
     # A deployment can explicitly pin one additional HTTPS staging service.
@@ -82,6 +127,7 @@ def connect(origin):
     headers = {"Authorization": "Bearer " + token(base, login=True)}
     identity, _ = request(base + "/api/v1/continuity/identity", headers=headers, timeout=10)
     scope = {"kind": "company", "origin": base, **{k: str(UUID(identity[k])) for k in ("tenant_id", "user_id")}}
+    resolve_identity_streams(identity, scope)
     with coding_sync.sync_lock():
         members = linked()
         if scope not in members:
@@ -98,7 +144,8 @@ def open_scope(scope):
         raise ValueError("Reconnect the company that owns this conversation before opening it.")
 
 
-def sync_events(scope, api):
+def sync_events(scope, api, *, conversation_id=None):
+    conv = str(UUID(conversation_id)) if conversation_id else events.conversation_id(scope)
     with events.database(scope) as db:
         cursor = int(events.metadata(db, "cursor", 0))
         outbox = [
@@ -108,14 +155,14 @@ def sync_events(scope, api):
     # Apply deletions first, even when many pages accumulated while disconnected.
     more = True
     while more:
-        batch = api(f"/continuity/events?after={cursor}&conversation_id={events.conversation_id(scope)}")
+        batch = api(f"/continuity/events?after={cursor}&conversation_id={conv}")
         more = batch["more"]
         with events.database(scope) as db:
             for row in batch["events"]:
                 if row["seq"] <= cursor:
                     raise ValueError("Invalid conversation cursor.")
                 cursor = row["seq"]
-                if row["event"]["conversation_id"] == events.conversation_id(scope):
+                if row["event"]["conversation_id"] == conv:
                     events.put(db, row["event"], seq=cursor)
             events.set_meta(db, "cursor", cursor)
             events.set_meta(db, "unavailable", "reconciling" if more else "")
@@ -123,7 +170,8 @@ def sync_events(scope, api):
         with events.database(scope) as db:
             if not db.execute("SELECT 1 FROM events WHERE id=? AND pending=1", (event["event_id"],)).fetchone():
                 continue
-        ack = api("/continuity/events", event)
+        payload = event if event.get("conversation_id") == conv else {**event, "conversation_id": conv}
+        ack = api("/continuity/events", payload)
         if ack["event_id"] != event["event_id"]:
             raise ValueError("Conversation acknowledgment mismatch.")
         with events.database(scope) as db:
@@ -138,13 +186,14 @@ def proofs(job):
     ]
 
 
-def send_job_report(directory, job, device, api, *, guidance_enabled):
+def send_job_report(directory, job, device, api, *, guidance_enabled, conversation_id=None):
     path = directory / "worker-report-sync.json"
     saved = coding_sync.read_json(path) or {"key": secrets.token_hex(32), "revision": 0}
+    conv = str(UUID(conversation_id)) if conversation_id else events.conversation_id(job["continuity"])
     report = {
         "device_id": device,
         "job_id": job["id"],
-        "conversation_id": events.conversation_id(job["continuity"]),
+        "conversation_id": conv,
         "status": job["status"],
         "stage": job.get("phase") or "",
         "patch_sha256": job.get("patch_sha256"),
@@ -175,13 +224,14 @@ def send_job_report(directory, job, device, api, *, guidance_enabled):
         write_private_json(path, saved)
 
 
-def sync_job(scope, directory, job, api, device):
+def sync_job(scope, directory, job, api, device, *, conversation_id=None):
     ledger = directory / "worker-decision-sync.json"
     record = coding_sync.read_json(ledger)
     b = job.get("blocker") or {}
     if job["status"] == "awaiting_decision" and b.get("required_authority") == "isolated_postgres":
         action = str(UUID(b["action_id"]))
         if not record or record["spec"]["action_id"] != action:
+            conv = str(UUID(conversation_id)) if conversation_id else events.conversation_id(job["continuity"])
             record = {
                 "spec": {
                     "action_id": action,
@@ -189,7 +239,7 @@ def sync_job(scope, directory, job, api, device):
                     "device_id": device,
                     "action": "isolated_postgres",
                     "binding": b["binding"],
-                    "conversation_id": events.conversation_id(job["continuity"]),
+                    "conversation_id": conv,
                     "base": job["base"],
                     "patch_sha256": job["patch_sha256"],
                     "checks": job["checks"],
@@ -295,27 +345,30 @@ def sync_job(scope, directory, job, api, device):
 
 def cycle():
     errors = []
+    configured_scope = configured()
+    synced_streams = []
     for scope in linked():
         try:
-            cycle_scope(scope)
+            streams = cycle_scope(scope)
+            if scope == configured_scope or not synced_streams:
+                synced_streams = list(streams or ())
         except (KeyError, ValueError, OSError) as error:
             errors.append(error)
     if errors:
         raise errors[0]
+    return synced_streams
 
 
 def cycle_scope(scope):
     with coding_sync.sync_lock():
         if scope not in linked():
-            return
+            return []
         base = platform_origin(scope["origin"])
         try:
             try:
                 signed_in = token(base, scope=scope)
             except (ValueError, OSError, KeyError):
-                for kind in ("company", "personal"):
-                    with events.database({**scope, "kind": kind}) as db:
-                        events.set_meta(db, "unavailable", "sign-in")
+                _mark_unavailable(scope, "sign-in")
                 raise
             headers = {
                 "Authorization": "Bearer " + signed_in,
@@ -327,17 +380,37 @@ def cycle_scope(scope):
                 extras = {"X-AMOS-Worker-Key": key} if key else {}
                 return request(base + "/api/v1" + path, data, headers | extras, timeout=8)[0]
 
-            guidance_enabled = sync_events(scope, api)
-            sync_events({**scope, "kind": "personal"}, api)
+            identity = api("/continuity/identity")
+            streams = resolve_identity_streams(identity, scope)
+            guidance_enabled = sync_events(scope, api, conversation_id=streams["company"])
+            for kind in ("personal", "coding"):
+                if kind in streams:
+                    sync_events({**scope, "kind": kind}, api, conversation_id=streams[kind])
+            if "coding" not in streams:
+                coding_view = {**scope, "kind": "coding"}
+                coding_db = state_directory() / "continuity" / (events.conversation_id(coding_view) + ".sqlite3")
+                if coding_db.exists():
+                    with events.database(coding_view) as db:
+                        if events.metadata(db, "unavailable") == "sign-in" and int(events.metadata(db, "cursor", 0)) == 0:
+                            events.set_meta(db, "unavailable", "")
             with events.database(scope) as db:
                 device = events.metadata(db, "device")
+            active_scopes = [{**scope, "kind": kind} for kind in streams]
             job_errors = []
             for path in (state_directory() / "jobs").glob("*/job.json"):
                 try:
                     job = jobs.read_job(path.parent)
-                    if job.get("continuity") in (scope, {**scope, "kind": "personal"}):
-                        send_job_report(path.parent, job, device, api, guidance_enabled=guidance_enabled)
-                        sync_job(scope, path.parent, job, api, device)
+                    if job.get("continuity") in active_scopes:
+                        job_kind = job["continuity"]["kind"]
+                        send_job_report(
+                            path.parent,
+                            job,
+                            device,
+                            api,
+                            guidance_enabled=guidance_enabled,
+                            conversation_id=streams[job_kind],
+                        )
+                        sync_job(scope, path.parent, job, api, device, conversation_id=streams[job_kind])
                 except HTTPStatusError as exc:
                     if exc.status in (401, 403):
                         raise
@@ -345,9 +418,11 @@ def cycle_scope(scope):
                 except (KeyError, ValueError, OSError) as exc:
                     job_errors.append(exc)
             decisions = api("/worker-decisions")["decisions"]
-            for kind in ("personal", "company"):
+            for kind in ("personal", "coding", "company"):
+                if kind not in streams:
+                    continue
                 view = {**scope, "kind": kind}
-                conv = events.conversation_id(view)
+                conv = streams[kind]
                 jobs_feed = api("/continuity/jobs?conversation_id=" + conv)["jobs"]
                 same = [d for d in decisions if d["spec"].get("conversation_id") == conv]
                 with events.database(view) as db:
@@ -358,9 +433,8 @@ def cycle_scope(scope):
                     )
             if job_errors:
                 raise job_errors[0]
+            return list(streams)
         except HTTPStatusError as exc:
             if exc.status in (401, 403):
-                for kind in ("company", "personal"):
-                    with events.database({**scope, "kind": kind}) as db:
-                        events.set_meta(db, "unavailable", "membership")
+                _mark_unavailable(scope, "membership")
             raise
