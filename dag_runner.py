@@ -66,6 +66,9 @@ def _validate_acyclic(nodes):
         _require_str(node.get("repo"), "node.repo", default="")
         _require_str(node.get("provider"), "node.provider", default="")
         _require_str(node.get("model"), "node.model", default="")
+        effort = _require_str(node.get("effort"), "node.effort", default="")
+        if effort not in ("", "off", "low", "medium", "high"):
+            raise ValueError(f"Invalid effort for node {name!r}: {effort!r}")
         _require_int(node.get("energy_cost", 10), "node.energy_cost", minimum=0)
         deps = node.get("depends_on")
         if deps is not None:
@@ -148,6 +151,7 @@ class DAGStore:
                     repo TEXT NOT NULL DEFAULT '',
                     provider TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
+                    effort TEXT NOT NULL DEFAULT '',
                     depends_on TEXT NOT NULL DEFAULT '[]',
                     energy_cost INTEGER NOT NULL DEFAULT 10,
                     status TEXT NOT NULL DEFAULT 'pending',
@@ -162,7 +166,7 @@ class DAGStore:
             )
             conn.execute("BEGIN IMMEDIATE")
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(dag_nodes)").fetchall()}
-            for col_name in ("provider", "model"):
+            for col_name in ("provider", "model", "effort"):
                 if col_name not in cols:
                     try:
                         conn.execute(f"ALTER TABLE dag_nodes ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
@@ -201,9 +205,9 @@ class DAGStore:
                 conn.execute(
                     """
                     INSERT INTO dag_nodes(
-                        id, dag_id, name, kind, agent, task, repo, provider, model, depends_on, energy_cost,
+                        id, dag_id, name, kind, agent, task, repo, provider, model, effort, depends_on, energy_cost,
                         status, job_id, result_summary, inbox_item_id, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', '', ?)
                     """,
                     (
                         node_id,
@@ -215,6 +219,7 @@ class DAGStore:
                         _require_str(node.get("repo"), "node.repo", default="").strip(),
                         _require_str(node.get("provider"), "node.provider", default="").strip(),
                         _require_str(node.get("model"), "node.model", default="").strip(),
+                        _require_str(node.get("effort"), "node.effort", default=""),
                         json.dumps(list(node.get("depends_on") or ())),
                         _require_int(node.get("energy_cost", 10), "node.energy_cost", minimum=0),
                         now,
@@ -567,6 +572,20 @@ class DAGStore:
                 )
             if cur.rowcount > 0:
                 dag = self.get_dag(dag_id)
+                completed_summaries = [
+                    f"[{n['name']}] {(n.get('result_summary') or '').strip()}"
+                    for n in dag["nodes"]
+                    if n.get("status") == "completed" and (n.get("result_summary") or "").strip()
+                ]
+                training_payload = None
+                if final_status == "completed" and completed_summaries and (dag.get("objective") or "").strip():
+                    training_payload = {
+                        "task_family": f"amosd-dag-{(dag.get('title') or 'ops').lower().replace(' ', '-')[:48]}",
+                        "user": (dag["objective"] or "")[:8000],
+                        "assistant": "\n\n".join(completed_summaries)[:12000],
+                        "target_kind": "verified-synthesis",
+                        "deidentified": False,
+                    }
                 company_brain.export_organism_trace(
                     episode_id=dag_id,
                     tenant_id=dag["tenant_id"],
@@ -577,6 +596,7 @@ class DAGStore:
                     energy_spent=dag["energy_spent"],
                     verifier_outcome="passed" if final_status == "completed" else "failed",
                     checks=[{"node": n["name"], "status": n["status"]} for n in dag["nodes"]],
+                    training_payload=training_payload,
                     path=trace_path,
                 )
                 self.brain.enqueue_decision(
