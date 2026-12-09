@@ -540,7 +540,7 @@ def format_portfolio_summary(portfolio):
 
 def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provider="", model="",
                           task="", energy_spent=0, verifier_outcome="unverified", checks=(),
-                          artifacts=(), path=None):
+                          artifacts=(), training_payload=None, path=None):
     """Append a canonical AMOS Organism-compatible JSONL episode trace (verifier-attested, not model-minted)."""
     target = Path(path) if path is not None else organism_trace_path()
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -558,6 +558,8 @@ def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provide
         "artifacts": list(artifacts or ()),
         "timestamp": time(),
     }
+    if isinstance(training_payload, dict) and training_payload:
+        record["training_payload"] = training_payload
     line = json.dumps(record, ensure_ascii=False) + "\n"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
