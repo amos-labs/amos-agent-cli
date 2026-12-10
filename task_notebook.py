@@ -17,6 +17,54 @@ from progress_watch import matches_quote, observable_fields, structured_result
 EVIDENCE_INPUT_CHARS = 98_000
 
 
+def fit_model_history(prompt, tools, limit, receipts, *, clip_latest=False):
+    """Fit a candidate's copy while preserving instructions and complete tool-call envelopes."""
+    if not limit:
+        return prompt
+    excess = len(json.dumps([prompt, tools], ensure_ascii=False)) - limit
+    if excess <= 0:
+        return prompt
+    batches = []
+    for start, message in enumerate(prompt):
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            continue
+        end = start + 1
+        while end < len(prompt) and prompt[end].get("role") == "tool":
+            end += 1
+        if end > start + 1:
+            batches.append((start, end))
+    fitted = []
+    cursor = 0
+    for start, end in batches[:-1]:
+        notes = [f"note-{receipts[id(m)]}" for m in prompt[start + 1:end] if id(m) in receipts]
+        marker = {"role": "assistant", "content": "Earlier tool batch omitted for space." +
+                  (" Saved results: " + ", ".join(notes) if notes else "")}
+        saved = len(json.dumps(prompt[start:end], ensure_ascii=False)) - len(json.dumps(marker))
+        if saved <= 0:
+            continue
+        fitted.extend(prompt[cursor:start])
+        fitted.append(marker)
+        cursor = end
+        excess -= saved
+        if excess <= 0:
+            break
+    fitted = fitted + prompt[cursor:] if cursor else prompt
+    if clip_latest and excess > 0:
+        for index, msg in enumerate(fitted):
+            receipt = receipts.get(id(msg))
+            body = msg.get("content")
+            if msg.get("role") != "tool" or not receipt or not isinstance(body, str) or len(body) < 1024:
+                continue
+            clipped = body[:max(512, len(body) - excess - 80)] + f"\n[Full result: read_tool_result note-{receipt}, offset 0.]"
+            if fitted is prompt:
+                fitted = prompt.copy()
+            fitted[index] = {**msg, "content": clipped}
+            excess -= len(body) - len(clipped)
+            if excess <= 0:
+                break
+    return fitted
+
+
 def with_saved_evidence(book, prompt, tools, history_limit, task_entry, query):
     """Fill spare input capacity without modifying conversation history or tool batches."""
     if not book or not book.latest():

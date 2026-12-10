@@ -12,6 +12,17 @@ from terminal_dock import DockedReader
 
 
 class ProgressTests(unittest.TestCase):
+    def test_reworded_controller_searches_do_not_extend_the_investigation(self):
+        watch = ProgressWatch()
+        line = "app/controllers/amendments.rb:168:    @amendment.redeliver!"
+        result = "Bash exit 0.\n" + line
+        def search(terms, output):
+            return watch.unchanged("bash", {"command": f"grep -rn {terms} app"}, output)
+        self.assertFalse(search("deliver", result))
+        self.assertTrue(search("redeliver", result + "\nrc=0\n"))
+        self.assertFalse(search("amendment", result + "\napp/views/show.erb:72:Approve"))
+        self.assertFalse(search("Approve", "Bash exit 0.\nApproved"))
+
     def test_pause_shows_scoped_lookup_error_before_a_blocker_is_known(self):
         evidence = [
             'mcp_use {"handle":"fixture:user_record","arguments":{"email":"test@example.org"}}:\n'

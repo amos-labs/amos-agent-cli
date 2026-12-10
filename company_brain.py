@@ -1,4 +1,5 @@
 """SQLite multi-company brain: FTS5 memory, Initiative Ledger, Decision Inbox, signed offline company cache, and Organism trace export."""
+import base64
 from contextlib import contextmanager
 import hashlib
 import json
@@ -566,3 +567,102 @@ def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provide
         handle.write(line)
         handle.flush()
     return record
+
+
+def resolve_active_tenant_id(brain=None, *, state_dir=None):
+    """Resolve active company tenant_id from amos.json OAuth state, CompanyBrain, or continuity-link.json."""
+    root = Path(state_dir) if state_dir is not None else state_directory()
+    amos_path = root / "amos.json"
+    if amos_path.is_file():
+        try:
+            stored = json.loads(amos_path.read_text(encoding="utf-8"))
+            if isinstance(stored, dict):
+                direct = str(stored.get("tenant_id") or (stored.get("token") or {}).get("tenant_id") or "").strip()
+                if direct:
+                    return direct
+                access_token = str((stored.get("token") or {}).get("access_token") or "").strip()
+                parts = access_token.split(".")
+                if len(parts) == 3:
+                    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+                    claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                    if isinstance(claims, dict):
+                        jwt_tid = str(claims.get("tenant_id") or claims.get("tid") or "").strip()
+                        if jwt_tid:
+                            return jwt_tid
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    if brain is not None:
+        try:
+            active = str(brain.active_company() or "").strip()
+            if active:
+                return active
+        except Exception:
+            pass
+    link_path = root / "continuity-link.json"
+    if link_path.is_file():
+        try:
+            link = json.loads(link_path.read_text(encoding="utf-8"))
+            if isinstance(link, dict):
+                linked_tid = str(link.get("tenant_id") or "").strip()
+                if linked_tid:
+                    return linked_tid
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return ""
+
+
+def extract_qualified_procedures(resume_payload):
+    """Extract qualified learned procedures from a resume_company(include_procedures=True) response."""
+    if not isinstance(resume_payload, dict):
+        return [], ""
+    section = resume_payload.get("procedures")
+    snapshot_sha = ""
+    raw_items = ()
+    if isinstance(section, dict):
+        snapshot_sha = str(section.get("procedure_snapshot_sha256") or "").strip()
+        status = section.get("status")
+        if status not in (None, "available"):
+            return [], snapshot_sha
+        if isinstance(section.get("procedures"), list):
+            raw_items = section["procedures"]
+    elif isinstance(section, list):
+        raw_items = section
+    qualified = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        proc_id = str(item.get("id") or "").strip()
+        statement = str(item.get("statement") or "").strip()
+        if not proc_id or not statement:
+            continue
+        version = item.get("version", 1)
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            version = 1
+        qualified.append({
+            "id": proc_id,
+            "version": version,
+            "guidance": str(item.get("guidance") or "guide").strip(),
+            "statement": statement[:600],
+        })
+    return qualified[:16], snapshot_sha
+
+
+def format_learned_procedures_block(procedures, *, max_items=8):
+    """Render a compact system-prompt block for qualified company procedures."""
+    if not isinstance(procedures, (list, tuple)) or not procedures:
+        return ""
+    lines = ["Learned Company Procedures (cite as procedure:<id>@<version> when applied):"]
+    for item in procedures[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        proc_id = str(item.get("id") or "").strip()
+        statement = str(item.get("statement") or "").strip()
+        if not proc_id or not statement:
+            continue
+        version = item.get("version", 1)
+        guidance = str(item.get("guidance") or "").strip()
+        prefix = f"({guidance}) " if guidance else ""
+        lines.append(f"- [procedure:{proc_id}@{version}] {prefix}{statement}")
+    return "\n".join(lines) if len(lines) > 1 else ""

@@ -72,10 +72,10 @@ class AlwaysOnWorkflowTest(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 messages = request["messages"]
-                tools = [t["function"]["name"] for t in request["tools"]]
+                tools = [t["function"]["name"] for t in request.get("tools", ())]
                 if "use_workspace" in tools or "start_job" in tools:
                     latest = next(m["content"] for m in reversed(messages) if m["role"] == "user")
-                    if "where is the coding job" in latest and '"assignment"' in latest:
+                    if "where is the coding job" in latest and any('"assignment"' in str(m.get("content")) for m in messages):
                         reply = {"content": "The worker is still editing."}
                     elif "What should we call the demo?" in latest:
                         reply = {"content": "Call it Springboard."}

@@ -10,6 +10,7 @@ from threading import RLock
 import tty
 
 from prompt_toolkit.document import Document
+from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.processors import Processor, Transformation
 from prompt_toolkit.layout.utils import explode_text_fragments
@@ -108,6 +109,7 @@ class DockedReader:
         self.draft = Document()
         self.save_draft = lambda doc: None
         self.notice = lambda: ""
+        self.new_worker_notices = lambda: []
         self.resume_ready = lambda: False
         self.model = self.directory = ""
         # Keep the existing editor and key bindings. Its picker opens above it.
@@ -140,6 +142,9 @@ class DockedReader:
             while True:
                 await asyncio.sleep(2)
                 app = self.session.app
+                if not app.is_done:
+                    for message in self.new_worker_notices():
+                        await run_in_terminal(lambda text=message: print(text + "\n", flush=True))
                 if not app.is_done and not buffer.text and self.resume_ready():
                     automatic = True
                     app.exit(result="/continue")
@@ -170,7 +175,8 @@ class DockedReader:
 
     @contextmanager
     def working(self, model, directory):
-        dock = TurnDock(self.session.input, model, directory, self.draft, self.save_draft, self.notice)
+        dock = TurnDock(self.session.input, model, directory, self.draft, self.save_draft, self.notice,
+                        self.new_worker_notices)
         try:
             with dock.running():
                 yield dock
@@ -193,9 +199,11 @@ class TranscriptStream:
 
 
 class TurnDock:
-    def __init__(self, keyboard, model, directory, draft, save_draft=lambda doc: None, notice=lambda: ""):
+    def __init__(self, keyboard, model, directory, draft, save_draft=lambda doc: None, notice=lambda: "",
+                 new_worker_notices=lambda: []):
         self.save_draft = save_draft
         self.notice = notice
+        self.new_worker_notices = new_worker_notices
         self.last_notice = ""
         self.keyboard = keyboard
         self.model = model
@@ -216,6 +224,8 @@ class TurnDock:
         with self.lock:
             notice = self.notice()
             if size == self.size:
+                for message in self.new_worker_notices():
+                    self.emit("\0338\n" + message + "\n\0337" + self.cursor)
                 if notice != self.last_notice:
                     self.last_notice = notice
                     self.draw()
@@ -325,6 +335,9 @@ class TurnDock:
                 key = press.key
                 doc = self.document
                 left, right = doc.text_before_cursor, doc.text_after_cursor
+                if key == Keys.ControlC:
+                    # Raw terminals can deliver Ctrl+C as a key instead of SIGINT.
+                    raise KeyboardInterrupt
                 if key in (Keys.Enter, Keys.ControlJ):
                     lines.append(doc.text)
                     if doc.text:

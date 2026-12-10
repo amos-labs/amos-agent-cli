@@ -36,6 +36,35 @@ def worker_model(profile, model, messages, tools, display=None):
 
 
 class WorkerQuestionsTest(unittest.TestCase):
+    def test_sandbox_database_blocker_parks_the_patch_for_a_decision(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, AMOS_STATE_DIR=temp):
+            root = Path(temp)
+            repo = root / "repo"
+            repo.mkdir()
+            jobs.git(repo, "init", "-q")
+            jobs.git(repo, "-c", "user.email=test@example.org", "-c", "user.name=Test",
+                     "commit", "--allow-empty", "-qm", "fixture")
+            config = root / "profiles.json"
+            config.write_text(json.dumps({"profiles": {"test": {"model": "worker", "url": "http://localhost"}}}))
+            with patch.object(jobs, "launch", side_effect=lambda directory, entry: jobs.read_job(directory)):
+                job = jobs.create_job(Path(__file__), "default", Session(root/"chat.json", load=False).snapshot(),
+                                      agent="coding", task="Verify the patch", repo=str(repo), provider="test",
+                                      model="worker", profiles=str(config), base=jobs.git(repo, "rev-parse", "HEAD").strip(),
+                                      github=None, web=False, mcp=[], max_turns=8, keep_awake=False,
+                                      resume=False, checks=["bundle exec rspec"])
+            directory = jobs.job_directory(job["id"])
+            tree = jobs.edit_worktree(directory, job)
+            (tree / "change").write_text("fixture patch")
+            call = {"tool_calls": [{"id": "check", "function": {"name": "run_check", "arguments": '{"index":1}'}}]}
+            blocked = harness.worker_env.EnvironmentBlocked("database_permission", "Needs test DB", authority="isolated_postgres")
+            with patch.object(harness, "chat", side_effect=[call]), patch.object(
+                    harness.coding_checks, "run_check", side_effect=blocked):
+                result = harness.execute_job_stage(directory, job, directory, job)
+            self.assertEqual(result["status"], "awaiting_decision")
+            self.assertEqual(result["verification"][0]["status"], "environment_blocked")
+            self.assertEqual(result["blocker"]["patch_sha256"], jobs.patch_digest((directory/"changes.patch").read_bytes()))
+            self.assertFalse(job.get("questions"))
+
     def test_worker_routes_question_pauses_and_resumes_after_human_reply(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, XDG_STATE_HOME=temp):
             root = Path(temp)

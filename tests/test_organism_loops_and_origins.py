@@ -1,0 +1,279 @@
+"""Tests for unified AMOS platform origins and Speed-2 / Speed-3 Organism loops."""
+import contextlib
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import socketserver
+import sys
+import tempfile
+import threading
+from time import time
+import unittest
+from unittest.mock import patch
+
+import amosd
+import coding_sync
+import company_brain
+import continuity_sync
+import dag_runner
+import harness
+import jobs
+import morning_triage
+import oauth
+
+
+class _EpisodeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class OrganismLoopsAndOriginsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self._env = patch.dict(os.environ, {
+            "AMOS_STATE_DIR": str(self.root),
+            "XDG_STATE_HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root),
+            "AMOS_PROVIDERS_OVERRIDE": "",
+        })
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self.brain = company_brain.CompanyBrain(self.root / "amos_brain.sqlite3")
+        self.dags = dag_runner.DAGStore(self.root / "amos_dags.sqlite3", brain=self.brain)
+
+    def test_both_amos_production_origins_and_cross_issuer_discovery_are_accepted(self):
+        for prod in ("https://app.amoslabs.com", "https://platform.custom.amoslabs.com"):
+            self.assertEqual(coding_sync.origin(prod), prod)
+            self.assertEqual(continuity_sync.platform_origin(prod), prod)
+            self.assertTrue(coding_sync.is_platform_origin(prod))
+
+        with patch.dict(os.environ, {"AMOS_BASE_URL": "https://staging-app.amoslabs.com"}):
+            self.assertEqual(coding_sync.default_platform(), "https://staging-app.amoslabs.com")
+
+        # app.amoslabs.com profile works seamlessly even while server discovery reports platform.custom.amoslabs.com
+        fake_meta = {
+            "issuer": "https://platform.custom.amoslabs.com",
+            "authorization_endpoint": "https://app.amoslabs.com/oauth/authorize",
+            "token_endpoint": "https://platform.custom.amoslabs.com/oauth/token",
+            "registration_endpoint": "https://platform.custom.amoslabs.com/oauth/register",
+            "code_challenge_methods_supported": ["S256"],
+        }
+        profile = {
+            "issuer": "https://app.amoslabs.com",
+            "url": "https://app.amoslabs.com/mcp",
+            "authorization_origin": "https://app.amoslabs.com",
+        }
+        with patch.object(oauth, "oauth_request", return_value=(fake_meta, {})):
+            resolved = oauth.issuer_metadata(profile)
+            self.assertEqual(resolved["token_endpoint"], "https://platform.custom.amoslabs.com/oauth/token")
+
+        # Existing continuity-link.json using platform.custom.amoslabs.com resolves OAuth without ValueError
+        scope = {
+            "kind": "company",
+            "origin": "https://platform.custom.amoslabs.com",
+            "tenant_id": "11111111-1111-1111-1111-111111111111",
+            "user_id": "22222222-2222-2222-2222-222222222222",
+        }
+        with patch.object(oauth, "load_token", return_value="legacy-oauth-token") as load_mock:
+            tok = continuity_sync.token("https://platform.custom.amoslabs.com", scope=scope)
+            self.assertEqual(tok, "legacy-oauth-token")
+            load_mock.assert_called_once()
+
+    def test_morning_triage_contains_no_hardcoded_founder_names(self):
+        src = Path(morning_triage.__file__).read_text(encoding="utf-8")
+        for forbidden in ("Rick", "nuvola-networks-inc", "Nuvola Networks, Inc.", "nuvola_academy"):
+            self.assertNotIn(forbidden, src)
+
+    def test_harness_injects_learned_company_procedures_into_system_prompt(self):
+        now = time()
+        self.brain.store_company_cache(
+            tenant_id="tenant-proc",
+            company_name="Procedures Co",
+            user_id="user-1",
+            role="owner",
+            scopes=["data:read"],
+            snapshot={
+                "procedures": [
+                    {
+                        "id": "gene:recover-reserved-tool-boundary",
+                        "version": 2,
+                        "guidance": "guide",
+                        "statement": "Request the exact Run Contract boundary change before retrying.",
+                    }
+                ]
+            },
+            issued_at=now,
+            expires_at=now + 3600,
+            cache_id="cache-1",
+            now=now,
+        )
+        self.brain.set_active_company("tenant-proc")
+
+        captured_prompts = []
+
+        def fake_chat(profile, model, messages, tools, display):
+            captured_prompts.append(messages)
+            return {"content": "Applied procedure:gene:recover-reserved-tool-boundary@2.", "finish_reason": "stop"}
+
+        with (
+            patch.object(sys, "argv", ["harness.py", "--agent", "orchestrator", "--repo", str(self.root), "--no-keep-awake", "--verification", "off"]),
+            patch.object(sys, "stdin", io.StringIO("Check contract recovery\n")),
+            patch.object(harness, "chat", fake_chat),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(harness.main(), 0)
+
+        system_text = captured_prompts[0][0]["content"]
+        self.assertIn("Learned Company Procedures (cite as procedure:<id>@<version> when applied):", system_text)
+        self.assertIn("[procedure:gene:recover-reserved-tool-boundary@2]", system_text)
+
+    def test_dag_populates_tenant_id_from_amos_json_and_excludes_skipped_optional_checks(self):
+        (self.root / "amos.json").write_text(json.dumps({
+            "token": {"access_token": "opaque-tok", "tenant_id": "tenant-from-amos-json"},
+            "client_id": "cid",
+            "saved_at": 9999999999.0,
+        }))
+        trace_file = self.root / "organism_traces.jsonl"
+        dag_id = self.dags.create_dag(
+            "Optional Branch DAG",
+            "Run primary synthesis even when optional enrichment is skipped",
+            [
+                {"name": "optional_enrich", "kind": "agent", "optional": True, "energy_cost": 5},
+                {"name": "synthesize", "kind": "notify", "depends_on": ["optional_enrich"], "task": "Done", "energy_cost": 5},
+            ],
+        )
+        self.assertEqual(self.dags.get_dag(dag_id)["tenant_id"], "tenant-from-amos-json")
+        self.dags.complete_node(dag_id, "optional_enrich", status="skipped", result_summary="Optional source offline")
+        done = self.dags.tick(dag_id, now=100.0, trace_path=trace_file)
+        self.assertEqual(done["status"], "completed")
+        traces = [json.loads(line) for line in trace_file.read_text().splitlines()]
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[0]["tenant_id"], "tenant-from-amos-json")
+        self.assertEqual(traces[0]["verifier_outcome"], "passed")
+        self.assertEqual(traces[0]["checks"], [{"node": "synthesize", "status": "completed"}])
+        self.assertIn("training_payload", traces[0])
+
+    def test_verified_3stage_coding_job_exports_organism_trace_once(self):
+        (self.root / "amos.json").write_text(json.dumps({
+            "token": {"access_token": "opaque-tok", "tenant_id": "tenant-coding"},
+            "client_id": "cid",
+            "saved_at": 9999999999.0,
+        }))
+        job_dir = self.root / "jobs" / "aabbccddeeff"
+        job_dir.mkdir(parents=True)
+        job = {
+            "id": "aabbccddeeff",
+            "status": "completed",
+            "verdict": "APPROVE",
+            "task": "Fix null pointer in billing webhook",
+            "result": "Reviewed and verified local patch.\n\npassed · pytest\n\nReview\nAPPROVE\nClean fix.",
+            "provider": "amos-qwen",
+            "model": "auto",
+            "patch_sha256": "deadbeef1234",
+            "workflow_models": {
+                "planner": ["amos-qwen", "auto"],
+                "coding": ["amos-qwen", "auto"],
+                "reviewer": ["amos-qwen", "auto"],
+            },
+            "stages": {"planner": {"status": "completed"}, "coding": {"status": "completed"}, "reviewer": {"status": "completed"}},
+            "verification": [{"command": "pytest -q", "status": "passed", "outcomes": ["webhook"]}],
+        }
+        jobs.save_job(job_dir, job)
+        trace_file = self.root / "organism_traces.jsonl"
+        exported = jobs.maybe_export_verified_coding_trace(job_dir, job, trace_path=trace_file)
+        self.assertIsNotNone(exported)
+        self.assertIsNone(jobs.maybe_export_verified_coding_trace(job_dir, job, trace_path=trace_file))
+        traces = [json.loads(line) for line in trace_file.read_text().splitlines()]
+        self.assertEqual(len(traces), 1)
+        self.assertEqual(traces[0]["tenant_id"], "tenant-coding")
+        self.assertEqual(traces[0]["training_payload"]["task_family"], "amosd-coding-verified")
+        self.assertTrue(all(c["status"] == "passed" for c in traces[0]["checks"]))
+
+    def test_sync_organism_traces_posts_episodes_tracks_cursor_and_defers_gracefully_when_404(self):
+        trace_file = self.root / "organism_traces.jsonl"
+        cursor_file = self.root / "organism_traces_cursor.json"
+        company_brain.export_organism_trace(
+            episode_id="ep-legacy",
+            tenant_id="tenant-1",
+            verifier_outcome="passed",
+            checks=[{"node": "n1", "status": "completed"}],
+            path=trace_file,
+        )
+        company_brain.export_organism_trace(
+            episode_id="ep-verified-1",
+            tenant_id="tenant-1",
+            role="dag_orchestrator",
+            verifier_outcome="passed",
+            checks=[{"node": "n1", "status": "completed"}],
+            training_payload={
+                "task_family": "amosd-dag-triage",
+                "user": "Summarize morning priorities",
+                "assistant": "[synthesize] Top 3 priorities ready.",
+            },
+            path=trace_file,
+        )
+
+        received = []
+        state = {"ready": False}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if not state["ready"]:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                received.append((self.path, self.headers.get("Authorization"), json.loads(raw.decode())))
+                body = json.dumps({"ok": True}).encode()
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = _EpisodeServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        sup = amosd.Supervisor(brain=self.brain, dags=self.dags)
+        with patch.dict(os.environ, {"AMOS_ACCESS_TOKEN": "tok-123"}):
+            # Before Platform endpoint deploys (404): fails gracefully without advancing past ep-verified-1
+            first = sup.sync_organism_traces(trace_path=trace_file, cursor_path=cursor_file, platform_origin=origin)
+            self.assertEqual(first["synced"], 0)
+            self.assertTrue(first.get("deferred"))
+            self.assertEqual(first["cursor"], 1)  # skipped legacy digest-only row, stopped on ep-verified-1
+
+            # Endpoint becomes live -> delivers ep-verified-1 and persists cursor=2
+            state["ready"] = True
+            second = sup.sync_organism_traces(trace_path=trace_file, cursor_path=cursor_file, platform_origin=origin)
+            self.assertEqual(second, {"synced": 1, "cursor": 2})
+            self.assertEqual(len(received), 1)
+            path, auth_hdr, payload = received[0]
+            self.assertEqual(path, "/api/v1/apps/episodes")
+            self.assertEqual(auth_hdr, "Bearer tok-123")
+            self.assertEqual(payload, {
+                "app_slug": "amosd-cli",
+                "episode_key": "ep-verified-1",
+                "task_family": "amosd-dag-triage",
+                "objective": "Summarize morning priorities",
+                "final_output": {"assistant": "[synthesize] Top 3 priorities ready."},
+                "verified_outcome": "pass",
+            })
+
+            # Subsequent run is a no-op
+            third = sup.sync_organism_traces(trace_path=trace_file, cursor_path=cursor_file, platform_origin=origin)
+            self.assertEqual(third, {"synced": 0, "cursor": 2})
+            self.assertEqual(len(received), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

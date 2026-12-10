@@ -102,7 +102,7 @@ def disconnect(scope=None):
 
 
 def token(origin, login=False, scope=None):
-    if origin != coding_sync.PLATFORM:
+    if not coding_sync.is_platform_origin(origin):
         platform_origin(origin)
         if origin.startswith("https://"):
             return os.environ["AMOS_CONTINUITY_STAGING_TOKEN"]
@@ -110,7 +110,7 @@ def token(origin, login=False, scope=None):
     profile = {
         "issuer": origin,
         "url": origin + "/mcp",
-        "authorization_origin": "https://app.amoslabs.com",
+        "authorization_origin": coding_sync.APP_PLATFORM,
         "scopes": ["continuity:sync"],
         "token_env": "AMOS_CONTINUITY_TOKEN",
     }
@@ -132,7 +132,7 @@ def connect(origin):
         members = linked()
         if scope not in members:
             members.append(scope)
-        if base == coding_sync.PLATFORM and not os.environ.get("AMOS_CONTINUITY_TOKEN"):
+        if coding_sync.is_platform_origin(base) and not os.environ.get("AMOS_CONTINUITY_TOKEN"):
             oauth.token_file("amos-continuity").replace(oauth.token_file(profile_name(scope)))
         write_private_json(state_directory() / "continuity-memberships.json", members)
         write_private_json(state_directory() / "continuity-link.json", scope)

@@ -72,14 +72,14 @@ When adding a feature, document the user workflow here and describe its
 tool where it is registered. The live list picks up the registered
 description automatically.
 
-The interactive CLI can implement and verify changes across multiple local Git checkouts in one conversation. It defaults to Qwen3.8 27B on the AMOS RTX 5090 over Tailscale. Foreground edits appear in the selected checkouts for local review.
+The interactive CLI can implement and verify changes across multiple local Git checkouts in one conversation. It defaults to Qwen4 35B-A3B on the AMOS RTX 5090 over Tailscale. Foreground edits appear in the selected checkouts for local review.
 
 Home Qwen defaults to one 131,072-token slot and a 260,000-character working-history budget.
-Use `/model amos-local` to select the default in an existing chat. For two concurrent inference
-requests, select `/model amos-local qwen3.8-27b`, which provides two 32,768-token slots.
-The router keeps one preset resident, so switching presets reloads the model on the GPU.
+Use `/model amos-local` to select the home GPU in an existing chat, or `/model amos-qwen` to use hosted Qwen.
 
 ### Working across projects
+
+To work in several folders under one directory, select their common parent with `/repo ~/Work/code-projects`. Use `/pwd` to see the selection. The foreground Orchestrator, Coding, Planner and Reviewer keep that directory when you switch between them. A delegated task can still name a specific checkout.
 
 Open the primary project with `agent --repo ~/Work/api --add-repo ~/Work/frontend`. Repeat `--add-repo` for additional checkouts. In an open chat, use `/projects add ../frontend`, `/projects` to list the checkouts, or `/projects remove ../frontend`. The conversation remembers these choices for each primary directory.
 
@@ -127,7 +127,7 @@ Packages are discovered on each task. Quote PDF rendering uses local Chromium an
 
 ## Start
 
-Interactive terminals use a local tmux server. Install tmux on each machine that runs the interactive CLI. Close the terminal or press Ctrl+B and then D to detach. Run `agent` to reattach to the default or last selected conversation. For a named conversation use `agent --session NAME`. The server retains the original process and launch settings while detached. Use `/stop` to interrupt a turn or `/quit` to end the session. A host reboot ends live processes; saved task checkpoints remain available with `/continue`. Local UI clients can use `agent --session NAME --session-control` for tmux's control protocol. Use `--direct` for a terminal-owned session. Explicit mail launches and noninteractive invocations run directly.
+Interactive terminals use a local tmux server. Install tmux on each machine that runs the interactive CLI. Close the terminal or press Ctrl+B and then D to detach. Run `agent` and press Enter to reattach to the suggested conversation, or type `n` to start a new one. For a named conversation use `agent --session NAME`. The server retains the original process and launch settings while detached. Use `/stop` to interrupt a turn or `/quit` to end the session. A host reboot ends live processes; saved task checkpoints remain available with `/continue`. Local UI clients can use `agent --session NAME --session-control` for tmux's control protocol. Use `--direct` for a terminal-owned session. Explicit mail launches and noninteractive invocations run directly.
 
 When a model request times out during a turn, AMOS shows a retry counter and makes up to five further attempts with the current prompt and tool results. You can interrupt or steer during the wait. With timeout failover enabled, AMOS tries available fallback providers first. If the final request still times out, use `/continue` to resume the saved task.
 
@@ -180,7 +180,7 @@ follow thinking effort again.
 | `/pwd` | Show the current workspace |
 | `!git status --short` | Run your Bash command in the workspace |
 | `/check npm test` | Give the model an exact approved command for this workspace |
-| `/model amos-local` | Use Qwen3.8 27B on the AMOS RTX 5090 |
+| `/model amos-local` | Use Qwen4 35B-A3B on the AMOS RTX 5090 |
 | `/model local` | Use the loopback model on this computer |
 | `/model openai MODEL_ID` | Use a frontier model for follow-ups |
 | `/key PROFILE` | Enter a provider API key in a masked prompt |
@@ -236,7 +236,7 @@ and keeps the task checkpoint if it cannot verify the answer.
 ## Saved sessions
 
 Interactive chat saves automatically. The prompt shows the current conversation name.
-Launching AMOS reopens the last conversation selected in the CLI. An explicit
+If a saved conversation exists, an interactive launch offers to continue it or start a new one. An explicit
 `--session NAME` or `--repo PATH` selects the starting conversation or workspace.
 
 | Command | Action |
@@ -659,6 +659,12 @@ on a control from the latest read. The same page stays available for follow-up
 questions until you leave the CLI conversation. Web tasks use these page tools
 even when you change desktop focus. Sites can still restrict automated access.
 
+For a direct PDF or PDF attachment, `browser_read(page_number=3)` extracts text
+from that numbered page and uses OCR when it has no text layer. The browser
+keeps a temporary copy for subsequent reads. `browser_save_pdf(path="letter.pdf")`
+saves the same bytes to a new file in the current workspace when requested.
+Opening or reading alone leaves the workspace unchanged.
+
 Home Qwen on AMOS accepts images. `browser_screen` sends the current viewport
 as an image and `browser_click_at` uses its pixel coordinates. For native apps,
 `desktop_open` launches a Wayland app on a headless Sway display with its own
@@ -760,7 +766,7 @@ Type to filter the names, then use the arrow keys and Enter to select. It
 includes GPT-6.2 Sol, GPT-6 Astra, GPT-6.2 Astra, Claude Fable 5.2, Claude
 Opus 5.5, and the configured Qwen profiles. You can still enter a custom model ID.
 
-Use `/model amos-qwen` for hosted Qwen3.8 27B, or start with
+Use `/model amos-qwen` for hosted Qwen4 35B-A3B, or start with
 `agent --provider amos-qwen`. This profile uses the AMOS OAuth connection
 and pins the expected served model. It uses your AMOS tenant's inference
 permissions and usage accounting. Run `/mcp login amos` if sign-in is needed.

@@ -44,7 +44,7 @@ def native_window(window):
 
 
 INPUT_TOOLS = {"desktop_open", "desktop_window", "desktop_activate", "desktop_pointer", "desktop_type", "desktop_key",
-               "browser_open", "browser_action", "browser_click_at"}
+               "browser_open", "browser_action", "browser_click_at", "browser_save_pdf"}
 LIVE_TOOLS = INPUT_TOOLS | {"desktop_workspaces", "desktop_inspect", "desktop_screen", "browser_read", "browser_screen"}
 
 

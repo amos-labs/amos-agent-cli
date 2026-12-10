@@ -103,7 +103,11 @@ class TurnInput:
 @contextmanager
 def foreground(enabled, stream=None, *, job_command=None, dock=None, history_command=None, queue_command=None, conversation=False):
     stream = sys.stdin if stream is None else stream
-    active = enabled and stream.isatty() and termios.tcgetattr(stream.fileno())[3] & termios.ICANON
+    # The dock reads individual keys and restores the terminal mode it inherits.
+    # Only the plain line reader relies on the terminal to buffer whole lines.
+    active = enabled and stream.isatty() and _current.get() is None and (
+        dock is not None or termios.tcgetattr(stream.fileno())[3] & termios.ICANON
+    )
     with (dock if active and dock else nullcontext()) as editor:
         controls = TurnInput(stream, job_command, editor, history_command, queue_command, conversation) if active else None
         with bind(controls):

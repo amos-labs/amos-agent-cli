@@ -20,10 +20,41 @@ class _FixtureHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class Phase1RoutingAndFixesTest(unittest.TestCase):
+    def test_connection_reset_before_reply_reaches_network_failover(self):
+        from urllib.error import URLError
+
+        with patch("urllib.request.build_opener") as opener, patch.object(services, "sleep"):
+            opener.return_value.open.side_effect = ConnectionResetError("peer reset")
+            with self.assertRaises(URLError) as raised:
+                services.request("https://example.org", retries=2)
+            self.assertIsInstance(raised.exception.reason, ConnectionResetError)
+            self.assertEqual(opener.return_value.open.call_count, 3)
+
+    def test_spend_cap_and_context_errors_surface_without_repeating_sensitive_body(self):
+        import io
+        from urllib.error import HTTPError
+
+        for status, text, reason in ((429, "Monthly spend cap reached for private-project", "spend cap"),
+                                     (400, "request (131225 tokens) exceeds the available context size (131072 tokens)",
+                                      "context length exceeded")):
+            body = json.dumps({"error": {"message": text}}).encode()
+            error = HTTPError("https://example.org", status, "", {}, io.BytesIO(body))
+            with patch("urllib.request.build_opener") as factory:
+                factory.return_value.open.side_effect = error
+                with self.assertRaises(services.HTTPStatusError) as raised:
+                    services.request("https://example.org", retries=2)
+                factory.return_value.open.assert_called_once()
+            self.assertEqual(raised.exception.reason, reason)
+            self.assertNotIn(text, str(raised.exception))
+
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
         self.state_home = Path(self._temp.name)
-        self._env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)})
+        self._env = patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.state_home),
+            "XDG_CONFIG_HOME": str(self.state_home),
+            "AMOS_PROVIDERS_OVERRIDE": "",
+        })
         self._env.start()
 
     def tearDown(self):
@@ -157,7 +188,10 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-            result, _ = services.request(url, {"hello": "world"}, retries=2, backoff_base=0.01, max_backoff=0.02)
+            notices = []
+            result, _ = services.request(url, {"hello": "world"}, retries=2, backoff_base=0.01, max_backoff=0.02,
+                                         on_http_retry=lambda error, n, limit, wait: notices.append((error.status, n, limit, wait)))
+            self.assertEqual(notices, [(503, 1, 2, 0)])
             self.assertEqual(result, {"ok": True})
             self.assertEqual(calls["count"], 2)
         finally:
@@ -271,7 +305,7 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
         finally:
             computer_use.COMMAND_ENV.reset(token)
 
-    def test_live_loop_falls_back_from_http_503_to_qwen(self):
+    def test_live_loop_falls_back_from_http_429_to_qwen_in_color(self):
         import contextlib
         import io
         import sys
@@ -281,7 +315,7 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
         def fake_chat(profile, model, messages, tools, display):
             called_models.append(model)
             if len(called_models) == 1:
-                raise services.HTTPStatusError("generativelanguage.googleapis.com", 503)
+                raise services.HTTPStatusError("generativelanguage.googleapis.com", 429)
             return {"content": "Handled via fallback Qwen.", "finish_reason": "stop"}
 
         with (
@@ -289,14 +323,37 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
                                        "--model", "gemini-4-neon", "--repo", str(self.state_home), "--no-keep-awake"]),
             patch.object(sys, "stdin", io.StringIO("Say hello\n")),
             patch.object(harness, "chat", fake_chat),
+            patch("terminal.color_enabled", return_value=True),
             contextlib.redirect_stdout(io.StringIO()) as stdout,
             contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             self.assertEqual(harness.main(), 0)
         self.assertEqual(called_models[0], "gemini-4-neon")
-        self.assertEqual(called_models[1], "qwen3.8-27b-128k")
+        self.assertEqual(called_models[1], "auto")
         self.assertIn("Handled via fallback Qwen.", stdout.getvalue())
-        self.assertIn("Fallback -> amos-local/qwen3.8-27b-128k", stderr.getvalue())
+        self.assertIn("Fallback -> amos-qwen/auto", stderr.getvalue())
+        self.assertIn("HTTP 429", stderr.getvalue())
+
+    def test_missing_anthropic_key_names_recovery_command_when_falling_back(self):
+        import contextlib
+        import io
+        import sys
+
+        replies = [
+            ValueError("Use /key PROFILE or set ANTHROPIC_API_KEY before using this connection."),
+            {"content": "Handled via fallback Qwen.", "finish_reason": "stop"},
+        ]
+        with (
+            patch.object(sys, "argv", ["harness.py", "--agent", "orchestrator", "--provider", "anthropic",
+                                       "--model", "claude-fable-5-2", "--repo", str(self.state_home), "--no-keep-awake"]),
+            patch.object(sys, "stdin", io.StringIO("Say hello\n")),
+            patch.object(harness, "chat", side_effect=replies),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(harness.main(), 0)
+        self.assertIn("Fallback -> amos-qwen/", stderr.getvalue())
+        self.assertIn("Use /key anthropic or set ANTHROPIC_API_KEY", stderr.getvalue())
 
     def test_live_loop_falls_back_past_amos_qwen_oauth_error_to_local(self):
         import contextlib
@@ -310,9 +367,9 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
             if len(called_models) == 1:
                 raise services.HTTPStatusError("amos.example.ts.net", 503)
             if len(called_models) == 2:
-                raise services.HTTPStatusError("amos.example.ts.net", 503)
-            if len(called_models) == 3:
                 raise ValueError("Run --login-mcp amos before using this connection.")
+            if len(called_models) == 3:
+                raise services.HTTPStatusError("amos.example.ts.net", 503)
             return {"content": "Handled via loopback local.", "finish_reason": "stop"}
 
         with (
@@ -336,10 +393,12 @@ class Phase1RoutingAndFixesTest(unittest.TestCase):
 
         def fake_chat(profile, model, messages, tools, display):
             called_models.append(model)
-            if len(called_models) <= 2:
+            if len(called_models) == 1:
                 raise services.HTTPStatusError("amos.example.ts.net", 503)
-            if len(called_models) == 3:
+            if len(called_models) == 2:
                 raise ValueError("OAuth discovery failed (offline).")
+            if len(called_models) == 3:
+                raise services.HTTPStatusError("amos.example.ts.net", 503)
             return {"content": "Offline local rescue.", "finish_reason": "stop"}
 
         with (

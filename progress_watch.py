@@ -2,6 +2,7 @@
 from collections import Counter, deque
 from hashlib import sha256
 import json
+import re
 from itertools import chain, islice
 from time import monotonic, sleep
 
@@ -138,6 +139,7 @@ class ProgressWatch:
     def __init__(self):
         self.operations = set()
         self.observations = {}
+        self.source_searches = deque(maxlen=12)
         self.recent = deque(maxlen=8)
         self.recent_calls = deque(maxlen=6)
         self.discovery_batches = 0
@@ -189,6 +191,17 @@ class ProgressWatch:
         digest = sha256(result.encode()).digest()
         unchanged = self.observations.get(key) == digest
         self.observations[key] = digest
+        if name == "bash" and re.search(r"\b(?:grep|rg)\s", arguments.get("command", "")):
+            # Different filters can rediscover the same path, line number and text.
+            # Compare actual output only after execution. An empty successful
+            # command, or a fresh diagnostic alongside the matches, still matters.
+            lines = result.splitlines()
+            hits = [line for line in lines[1:] if line.strip() and line != "rc=0"]
+            if (lines[:1] == ["Bash exit 0."] and hits
+                    and all(re.match(r"[^:\n]+:\d+:", line) for line in hits)):
+                found = {sha256(line.encode()).digest() for line in hits}
+                unchanged |= found.issubset(set().union(*self.source_searches))
+                self.source_searches.append(found)
         return unchanged
 
     def batch(self, repeated, discovery_only):

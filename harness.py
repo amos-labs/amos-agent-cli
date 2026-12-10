@@ -47,6 +47,7 @@ import continuity_sync
 import job_handoff
 import teams
 import worker_questions
+import worker_env
 from edit_steps import EditSteps, write_change
 from project_map import ranked_map
 from tool_activity import EXPLORATION, result_preview, tool_activity
@@ -63,7 +64,7 @@ from coding_cli import add_step_limit
 from discovery import Discovery, authorized
 from diagnostics import Diagnostics
 from mail_bridge import call as mail_call
-from task_notebook import execution_receipt
+from task_notebook import execution_receipt, fit_model_history
 from task_notebook import citation_hint, digest, file_version, notebook_path, open_notebook, source_lines, with_saved_evidence
 from session import Conversations, Notes, Session, state_directory, write_private_json
 from conversation_index import ConversationIndex
@@ -82,6 +83,7 @@ from oauth import load_token, login
 HERE = Path(__file__).resolve().parent
 MODEL_TIMEOUT_RETRIES = 5
 OUTPUT_LIMIT = 6500
+BASH_COMMAND_LIMIT = 3000
 RETENTION_RULE = (
     "When compacting context or writing a checkpoint, preserve every goal, approval, and receipt exactly. "
     "Preserve the most recent tool results specified by keepMostRecentToolResults when a count is supplied. "
@@ -101,6 +103,7 @@ AGENTS = {
     "omarchy": "Omarchy desktop", "mail": "Mail", "planner": "Planner", "reviewer": "Reviewer",
 }
 APP_AGENTS = {"amos", "nuvola"}
+PROJECT_AGENTS = {"orchestrator", "coding", "planner", "reviewer"}
 RUN_LIMITS = {"response_truncated", "turn_limit", "tool_call_limit"}
 CROSS_FILE_REPAIR_GUIDANCE = (
     "\nWhen debugging, compare the observed value with the expected value at the function you are inspecting. "
@@ -363,6 +366,26 @@ def process(args, root, timeout=20, *, env=None):
         return status, text
 
 
+def read_pdf_pages(file, start_line, line_count):
+    code, result = process(["pdftotext", "-f", str(start_line),
+                            "-l", str(start_line + min(line_count, 8) - 1), str(file), "-"], file.parent)
+    if code:
+        raise ValueError(result)
+    if result.strip():
+        return result
+    with tempfile.TemporaryDirectory() as temporary:
+        image = str(Path(temporary) / "page")
+        code, detail = process(["pdftoppm", "-f", str(start_line), "-l", str(start_line),
+                                "-scale-to", "2400", "-png", "-singlefile",
+                                str(file), image], file.parent)
+        if code:
+            raise ValueError(detail)
+        code, result = process(["tesseract", image + ".png", "stdout"], file.parent, timeout=30)
+        if code:
+            raise ValueError(result)
+    return f"OCR for PDF page {start_line}:\n" + result
+
+
 def schema(name, description, /, **properties):
     return {"type": "function", "function": {
         "name": name, "description": description,
@@ -370,6 +393,14 @@ def schema(name, description, /, **properties):
             key: {"type": kind} for key, kind in properties.items()
         }, "required": list(properties), "additionalProperties": False},
     }}
+
+
+def validate_bash_command(command):
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("Provide a non-empty Bash command.")
+    if len(command) > BASH_COMMAND_LIMIT:
+        raise ValueError(f"Bash command exceeds {BASH_COMMAND_LIMIT} characters. "
+                         "Split it into shorter commands or write a script file and invoke it.")
 
 
 def clipped(text):
@@ -446,7 +477,10 @@ class Workspace:
             try:
                 path = path.relative_to(self.root)
             except ValueError:
-                raise ValueError("Path is outside the current workspace.") from None
+                message = f"Path {path} is outside the current workspace {self.root}."
+                if not self.isolated:
+                    message += " Select its parent with /repo or attach the target checkout with /projects add."
+                raise ValueError(message) from None
         if not path.parts or ".." in path.parts or any(
             part.startswith(".") or part.lower() in BLOCKED for part in path.parts
         ) or path.suffix.lower() in SECRET_SUFFIXES:
@@ -535,23 +569,7 @@ class Workspace:
                                     "A bash cd applies to that command only. Use the checkout-qualified path.")
         extension = file.suffix.lower()
         if extension == ".pdf":
-            code, result = process(["pdftotext", "-f", str(start_line),
-                                    "-l", str(start_line + min(line_count, 8) - 1), str(file), "-"], self.root)
-            if code:
-                raise ValueError(result)
-            if result.strip():
-                return result
-            with tempfile.TemporaryDirectory() as temporary:
-                image = str(Path(temporary) / "page")
-                code, detail = process(["pdftoppm", "-f", str(start_line), "-l", str(start_line),
-                                        "-scale-to", "2400", "-png", "-singlefile",
-                                        str(file), image], self.root)
-                if code:
-                    raise ValueError(detail)
-                code, result = process(["tesseract", image + ".png", "stdout"], self.root, timeout=30)
-                if code:
-                    raise ValueError(result)
-            return f"OCR for PDF page {start_line}:\n" + result
+            return read_pdf_pages(file, start_line, line_count)
         offset = start_line - 1
         total_known = True
         if extension == ".docx":
@@ -635,14 +653,21 @@ class Workspace:
         file = self.path(path)
         if file.is_dir():
             raise ValueError("Request a diff for one file.")
-        code, result = process(["git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", path], self.root)
+        root = coding_verification.edit_root(self, path)
+        relative = str(file.relative_to(root))
+        git = ["git", "--literal-pathspecs"]
+        flags = ["--no-ext-diff", "--no-textconv"]
+        code, result = process([*git, "diff", *flags, "HEAD", "--", relative], root)
         if code:
-            raise ValueError(result)
+            raise ValueError(f"Git diff in {root}: {result.strip()}")
         if not result and file.is_file():
-            _, result = process(["git", "--literal-pathspecs", "ls-files", "--", path], self.root)
-            if not result:
-                _, result = process(["git", "--literal-pathspecs", "diff", "--no-index", "--no-ext-diff", "--no-textconv",
-                                     "--", "/dev/null", path], self.root)
+            code, tracked = process([*git, "ls-files", "--", relative], root)
+            if code:
+                raise ValueError(tracked)
+            if not tracked:
+                code, result = process([*git, "diff", "--no-index", *flags, "--", "/dev/null", relative], root)
+                if code not in (0, 1):
+                    raise ValueError(result)
         return result or "No diff."
 
     def run_check(self, index, *, sandbox=False, commands=None):
@@ -651,7 +676,8 @@ class Workspace:
         args = self.checks[index - 1]
         if sandbox:
             command = commands[index - 1] if commands is not None else shlex.join(args)
-            code, output = coding_checks.run_check(command, self.root, process, worker=self.worktree_shell)
+            code, output = coding_checks.run_check(command, self.root, process, worker=self.worktree_shell,
+                                                  test_database=os.environ.get("AMOS_ALLOW_TEST_POSTGRES") == "1")
         else:
             code, output = process(args, self.root, timeout=self.command_timeout)
         self.last_execution = execution_receipt(command if sandbox else shlex.join(args),code,output)
@@ -659,8 +685,7 @@ class Workspace:
         return f"Check {index} exited {code}.\n{output}"
 
     def bash(self, command):
-        if not isinstance(command, str) or not command.strip() or len(command) > 3000:
-            raise ValueError("Provide a Bash command of 1–3000 characters.")
+        validate_bash_command(command)
         if self.worktree_shell:
             code, output = coding_checks.run_worktree_shell(command, self.root, process, timeout=self.command_timeout)
             self.last_execution = execution_receipt(command,code,output)
@@ -714,6 +739,7 @@ def main():
     parser.add_argument("--agent", default="orchestrator",
                         help="Choose the coding or local desktop agent.")
     parser.add_argument("--replay-checks", metavar="JOB", help="Replay saved acceptance checks for a job owned by --session.")
+    parser.add_argument("--attach-job", metavar="JOB", help="Reattach to the interactive session owning JOB.")
     parser.add_argument("--session", help="Saved interactive session name.")
     parser.add_argument("--profiles", type=Path, default=HERE / "providers.json")
     parser.add_argument("--provider")
@@ -756,8 +782,20 @@ def main():
         args.effort = "off"
         if args.thinking_preview is None:
             args.thinking_preview = False
+    attached_job = None
+    if args.attach_job:
+        if args.task is not None:
+            parser.error("--attach-job opens an interactive session and cannot be combined with a task.")
+        try:
+            attached_job = jobs.inspect_job(jobs.job_directory(args.attach_job))
+        except ValueError as error:
+            parser.error(str(error))
+        owner = str(attached_job.get("owner") or "")
+        if not args.session and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", owner):
+            args.session = owner
     conversations = Conversations()
-    if args.task is None and not args.session and not args.mail and args.agent == "orchestrator":
+    implicit_session = args.task is None and not args.session and not args.mail and args.agent == "orchestrator"
+    if implicit_session:
         args.session = conversations.last()
     args.session = args.session or ("mail" if args.mail else args.agent if args.agent == "omarchy" else "default")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.session):
@@ -783,14 +821,24 @@ def main():
             parser.error("--repo must be an existing directory")
     if args.owned_terminal:
         os.environ["AMOS_PERSISTENT_PANE"] = os.environ.get("TMUX_PANE", "")
-    if args.session_control or (args.task is None and sys.stdin.isatty() and sys.stdout.isatty()
+    terminal_launch = args.task is None and sys.stdin.isatty() and sys.stdout.isatty()
+    if (implicit_session and terminal_launch and not
+            (args.private or args.session_control or args.owned_terminal or args.resume_on_start or args.attach_job)):
+        try:
+            args.session = conversations.choose_at_start(args.session)
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 0
+    if args.session_control or (terminal_launch
                                 and not (args.direct or args.owned_terminal or args.mail or args.private or args.agent == "mail")):
         if args.session_control and (args.task or args.mail or args.private or args.agent == "mail"):
             parser.error("Control mode requires a saved interactive conversation.")
         try:
             if args.session_control or which("tmux"):
-                persistent_terminal.attach(args.session, [a for a in sys.argv[1:] if a != "--session-control"],
-                                           control=args.session_control)
+                argv = [a for a in sys.argv[1:] if a != "--session-control"]
+                if implicit_session:
+                    argv = ["--session", args.session, *argv]
+                persistent_terminal.attach(args.session, argv, control=args.session_control)
             else:
                 print("Using a direct terminal. Install tmux for persistent foreground sessions.", file=sys.stderr)
         except ValueError as error:
@@ -811,6 +859,9 @@ def main():
                     args.provider, args.model = provider, args.model or model
                 if args.repo is None:
                     saved_repo = session.repo or session.workspaces.get("coding")
+                    if (agent_kind(session.mode, session) in PROJECT_AGENTS
+                            and agent_kind(session.last_agent, session) in PROJECT_AGENTS):
+                        saved_repo = session.workspaces.get(session.last_agent) or saved_repo
                     remembered = Path(saved_repo) if saved_repo else (
                         Path.home() if args.agent == "omarchy" else Path.cwd()
                     )
@@ -826,6 +877,10 @@ def main():
                 args.add_repo = []
                 args.log = Diagnostics(args.session)
                 args.log.start_session(agent=args.agent, resume_requested=args.resume_on_start)
+                if attached_job is not None:
+                    title = str(attached_job.get("title") or attached_job.get("task") or "Worker").splitlines()[0][:90]
+                    print(f"Reattached to job {attached_job['id']} [{attached_job.get('status', 'unknown')}] · {title}  (/jobs {attached_job['id']} for details)")
+                    attached_job = None
                 try:
                     with args.log.lifecycle():
                         result = interactive(args, config, session, conversations)
@@ -1617,6 +1672,8 @@ def interactive(args, config, session, conversations):
     prompt = prompt_reader(HELP, choices, lambda: agent_catalog(session).items(), job_choices, conversations.names)
     next_notice_check = 0
     notice = ""
+    outstanding_notices = {}
+    announced_notices = set()
 
     def job_notice():
         nonlocal next_notice_check, notice
@@ -1625,20 +1682,40 @@ def interactive(args, config, session, conversations):
         if monotonic() >= next_notice_check:
             next_notice_check = monotonic() + 2
             notice = ""
+            outstanding_notices.clear()
             for job in jobs.list_jobs(args.session):
                 if job["status"] == "awaiting_decision" and job.get("blocker"):
-                    notice = job_handoff.notice({job["id"]: job})
-                    break
-                if job["status"] == "awaiting_answer" and (question := jobs.pending_question(job)):
+                    key = (job["id"], job["blocker"]["action_id"])
+                    outstanding_notices[key] = job_handoff.notice({job["id"]: job})
+                elif job["status"] == "awaiting_answer" and (question := jobs.pending_question(job)):
+                    key = (job["id"], question["id"])
                     scope = "shared · " if question.get("shared") else ""
-                    notice = f"/jobs answer {job['id']} {question['id']}  ·  {scope}{question['text']}"
-                    break
+                    outstanding_notices[key] = (f"Worker {job['id']} asks ({question['id']}) · {scope}{question['text']}\n"
+                                                f"/jobs answer {job['id']} {question['id']} YOUR ANSWER")
+            if outstanding_notices:
+                identifier, item = next(iter(outstanding_notices))
+                first_text = outstanding_notices[(identifier, item)]
+                if "\n/jobs answer " in first_text:
+                    notice = f"Input needed · /jobs answer {identifier} {item}"
+                else:
+                    notice = f"Input needed · /jobs {identifier} · {item}"
             if not notice and session.pending and session.pending.get("wait_jobs"):
                 notice = "Waiting for coding job " + ", ".join(session.pending["wait_jobs"])
         return notice
 
+    def new_worker_notices():
+        if args.private or session.volatile:
+            return []
+        job_notice()
+        announced_notices.intersection_update(outstanding_notices)
+        messages = [text for key, text in outstanding_notices.items() if key not in announced_notices]
+        announced_notices.update(outstanding_notices)
+        return ["\n".join("".join(c if c.isprintable() else " " for c in line)
+                          for line in message.splitlines()) for message in messages]
+
     if hasattr(prompt, "save_draft"):
         prompt.notice = job_notice
+        prompt.new_worker_notices = new_worker_notices
         def worker_ready():
             return not args.private and job_handoff.ready_turn(session, args.session) is not None
         prompt.resume_ready = worker_ready
@@ -1659,13 +1736,11 @@ def interactive(args, config, session, conversations):
         offer_continue = pending.get("stop_reason") in RUN_LIMITS and not pending.get("limit_declined")
         try:
             if not args.private:
+                for message in new_worker_notices():
+                    terminal_status(message, "warning")
                 for job in jobs.list_jobs(args.session):
                     identifier, status = job["id"], job["status"]
-                    if status == "awaiting_decision" and announced_jobs.get(identifier) != status:
-                        terminal_status(job_handoff.notice({identifier:job}), "warning")
-                    if status not in jobs.ACTIVE and announced_jobs.get(identifier) != status:
-                        if job.get("work_summary") and job["status"] == "awaiting_answer":
-                            terminal_status(job["work_summary"], "warning")
+                    if status not in jobs.ACTIVE | {"awaiting_answer", "awaiting_decision"} and announced_jobs.get(identifier) != status:
                         terminal_status(f"Background job {identifier} · {job['agent']} · {status}. "
                                         f"Use /jobs {identifier} for details.", "delegate")
                     announced_jobs[identifier] = status
@@ -1773,7 +1848,7 @@ def interactive(args, config, session, conversations):
                 if option == "off":
                     return conversations.enter("default", remember=True) if session.path.stem!="default" else session
                 if option == "connect":
-                    scope = continuity_sync.connect(extra or continuity_sync.coding_sync.PLATFORM)
+                    scope = continuity_sync.connect(extra or continuity_sync.coding_sync.default_platform())
                 elif option == "company":
                     scope = (next((s for s in continuity_sync.linked() if s["tenant_id"]==extra.strip()),None)
                              if extra.strip() else continuity_sync.configured())
@@ -1944,7 +2019,8 @@ def interactive(args, config, session, conversations):
                 if target == session.mode:
                     print(f"{catalog[target]} is already active.")
                     continue
-                mode_github[session.mode] = args.github
+                mode_github[session.mode, args.repo] = args.github
+                share_workspace = agent_kind(session.mode, session) in PROJECT_AGENTS and target_kind in PROJECT_AGENTS
                 if target_kind == "mail" and not args.private:
                     session = session.in_memory()
                     history = session.history
@@ -1953,16 +2029,18 @@ def interactive(args, config, session, conversations):
                 session.mode = target
                 args.mail = target_kind == "mail"
                 args.agent = target
-                previous_workspace = args.repo
-                workspace = Path(session.repo) if session.repo else (
-                    Path.home() if target_kind in {"omarchy", "mail"} else previous_workspace
-                )
+                workspace = args.repo
+                if not share_workspace:
+                    if session.repo:
+                        workspace = Path(session.repo)
+                    elif target_kind in {"omarchy", "mail"}:
+                        workspace = Path.home()
                 if not workspace.is_dir():
                     workspace = Path.cwd()
                 args.repo = workspace
                 args.check = checks_by_directory.setdefault(workspace, [])
                 provider, model = agent_model(config, session, target, private=args.private)
-                args.github = mode_github.get(target)
+                args.github = mode_github.get((target, workspace))
                 args.provider, args.model = provider, model
                 session.repo = str(workspace)
                 session.save()
@@ -2375,7 +2453,7 @@ def interactive(args, config, session, conversations):
                     level = {"on": "medium", "med": "medium"}.get(value, value)
                     if level not in EFFORT_LEVELS:
                         raise ValueError("Use /thinking off, low, medium, or high.")
-                    if level in ("low", "high") and not settings.get("thinking_budgets"):
+                    if level in ("low", "high") and not (settings.get("thinking_budgets") or settings.get("native_reasoning_efforts")):
                         raise ValueError("This model supports a thinking toggle. Use /thinking on or off.")
                     args.effort = None
                     session.thinking_effort = level
@@ -2502,7 +2580,8 @@ def interactive(args, config, session, conversations):
                 if command == "/steer":
                     steer_task(args, session, [value.strip()])
                 detail = "with saved tool evidence" if session.pending.get("evidence") else "from the beginning of this request"
-                print(f"Continuing {detail}: {args.task}")
+                current_request = args.task.rsplit("\n\nUser update\n", 1)[-1]
+                print(f"Continuing {detail}: {current_request}")
                 session.repo = str(directory)
                 session.save()
                 execute_task(args, config, history, session, resume=True)
@@ -2667,9 +2746,8 @@ def execute_task(args, config, history, session=None, *, resume=False, planning=
             session.pending.update(stop_reason="error", stop_detail=f"The task stopped with {type(error).__name__}.")
             session.save()
             terminal_status(pause_handoff(session.pending), "warning", stream=sys.stderr)
-        http_status = re.fullmatch(r"[^\s]+ returned HTTP (\d{3})", str(error))
         event("task_error", error=type(error).__name__,
-              http_status=int(http_status[1]) if http_status else None,
+              http_status=error.status if isinstance(error, HTTPStatusError) else None,
               elapsed_ms=round((monotonic() - started) * 1000))
         raise
     if session and session.queued_prompts and interactive_turn and history is session.history:
@@ -2912,7 +2990,6 @@ def execute_job_stage(directory, job, control_directory, control_job):
         jobs.check_cancel(control_directory)
 
     if editing:
-        import worker_env
         try:
             write_private_json(control_directory / "env-manifest.json", worker_env.manifest(repo))
             if job["checks"]:
@@ -2974,6 +3051,9 @@ def execute_job_stage(directory, job, control_directory, control_job):
                 except turn_input.SteeringRequested:
                     apply_live_guidance(args, session, event)
                     resume = True
+                except worker_env.VerifyBlockedCheck:
+                    # Save the patch and reproduce the environment blocker in formal verification.
+                    break
         verification = []
         recovery = {}
         if editing:
@@ -3008,6 +3088,8 @@ def execute_job_stage(directory, job, control_directory, control_job):
                 log.event("verification_finished", run=run_id, job=job["id"],
                           step=index, exit_status=code, outcome=verification[-1]["status"])
                 jobs.save_job(control_directory, control_job, verification=verification)
+                if recovery:
+                    break
     control_job.pop("active_check",None)
     approvals = report.get("approvals", [])
     result = report.get("answer") or (
@@ -3150,12 +3232,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     if allow_browser:
         browser = getattr(args, "browser_page", None)
         if browser is None:
-            browser = BrowserPage()
+            browser = BrowserPage(read_pdf_pages)
             atexit.register(browser.close)
             args.browser_page = browser
         add(browser.browser_open, "Open an HTTP(S) URL in the agent's isolated Chromium browser. Web tasks start here.", url="string")
-        add(browser.browser_read, "Read the current URL, title and accessible page content with actionable refs. Optional text query and character offset.", offset="integer", query="string")
+        add(browser.browser_read, "Read the current URL, title and accessible page content with actionable refs. For PDFs, read a numbered page (default 1). Optional text query and character offset within the result.", offset="integer", query="string", page_number="integer")
         registered["browser_read"][1]["function"]["parameters"]["required"] = []
+        def browser_save_pdf(path):
+            destination = ws.path(path)
+            return browser.save_pdf(destination)
+
+        add(browser_save_pdf, "Save the open PDF to a new .pdf file in the current workspace when requested.", path="string")
         add(browser.browser_action, "Act on the current page: click a ref, fill a ref with text, press a key on a ref, select a label, or scroll up/down.", action="string", ref="string", value="string")
         registered["browser_action"][1]["function"]["parameters"]["required"] = ["action"]
         if vision:
@@ -3342,7 +3429,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         "Follow Next start_line to continue.",
         path="string", start_line="integer", line_count="integer")
     if not planning and (not inspect_only or background_edit):
-        add(ws.apply_edit, "Replace exact old text once. Empty old text is only for creating a new file.",
+        add(ws.apply_edit, "Replace exact old text once in the workspace or an attached checkout. "
+            "A read from another checkout does not select it for edits. Empty old text creates a new file.",
             path="string", old="string", new="string")
     add(ws.diff, "Inspect the working-tree diff for one path.", path="string")
     if planning or background_edit:
@@ -3456,7 +3544,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             start_line="integer", project="string")
         registered["review_diff"][1]["function"]["parameters"]["required"] = []
     if args.bash and not planning:
-        add(ws.bash, "Run a project-related Bash command in the current directory.", command="string")
+        add(ws.bash, f"Run a project-related Bash command in the current directory (at most {BASH_COMMAND_LIMIT} characters). "
+            "For longer operations, split the command or write a script file and invoke it.", command="string")
         if background_edit:
             def install_gem(name, version=""):
                 return coding_checks.install_gem(repo, name, version, process)
@@ -3472,7 +3561,12 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             nonlocal repeated_failure
             cache = getattr(args, "tested_patch_checks", None)
             digest_before = jobs.patch_digest(jobs.worktree_patch(repo)) if cache is not None else None
-            result = ws.run_check(index, sandbox=background_edit, commands=args.check)
+            try:
+                result = ws.run_check(index, sandbox=background_edit, commands=args.check)
+            except worker_env.EnvironmentBlocked as exc:
+                if background_edit and cache is not None and digest_before != jobs.patch_digest(b""):
+                    raise worker_env.VerifyBlockedCheck() from exc
+                raise
             if cache is not None and digest_before == jobs.patch_digest(jobs.worktree_patch(repo)):
                 code = ws.results[-1][1]
                 cache[index, digest_before] = (code, result.partition("\n")[2])
@@ -3999,7 +4093,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             child.provider, child.model = agent_model(config, session, agent, private=child.private)
             if project_root:
                 child.repo = project_root
-            elif specialist not in {"coding", "reviewer"}:
+            elif specialist not in PROJECT_AGENTS:
                 saved = session.workspaces.get(agent) if session else None
                 child.repo = Path(saved) if saved and Path(saved).is_dir() else (
                     Path.home() if specialist in {"omarchy", "mail"} else repo
@@ -4690,7 +4784,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     if allow_browser:
         instructions += (
             "\nFor web research use browser_open, browser_read, browser_action and (when available) browser_screen. "
-            "All browser tools operate on one isolated page. Do not inspect the user's desktop or personal tabs "
+            "Read a PDF with browser_read(page_number=...). Use browser_save_pdf for a requested copy. All browser tools operate on one isolated page. Do not inspect the user's desktop or personal tabs "
             "for web tasks. Verify the URL and evidence on that page before reporting price, stock or store. "
             "When a browser or native window handle expires after restart, reopen the URL with browser_open if "
             "the user wants browsing. A failed inspection only describes that handle. When stock is unverified, "
@@ -4808,6 +4902,13 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     ) if audit else ""
     original_request = args.task
     task_message = f"Working directory: {repo}\n\n{original_request}"
+    if "\n\nUser update\n" in original_request:
+        instructions += ("\nUser updates in the current task are chronological. The latest update takes "
+                         "precedence over an earlier pause or handoff. Continue authorized work when asked.")
+        selected_thread = (session.pending or {}).get("thread_handoff", {}) if session else {}
+        if selected_thread.get("request") == original_request.rsplit("\n\nUser update\n", 1)[-1]:
+            task_message += ("\nConversation router's summary for context (verify against the request): "
+                             + selected_thread["summary"])
     if orchestrator and session and session.pending:
         task_message += job_handoff.integration_context(session.pending)
     if session:
@@ -5000,6 +5101,32 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             title="string", company_name="string", priority="string", next_action="string")
         registered["create_initiative"][1]["function"]["parameters"]["required"] = ["title"]
 
+    if not private:
+        try:
+            proc_brain = company_brain.CompanyBrain()
+            proc_tid = (
+                str((session.continuity or {}).get("tenant_id") or "").strip()
+                if (session and session.continuity)
+                else ""
+            ) or proc_brain.active_company()
+            proc_cached = proc_brain.get_company_cache(proc_tid) if proc_tid else None
+            learned_procedures = ((proc_cached or {}).get("snapshot") or {}).get("procedures")
+            if learned_procedures is None and "amos" in automatic and proc_cached is None:
+                try:
+                    amos_client = discovery.client("amos")
+                    raw_resume = amos_client.call("resume_company", {"include_procedures": True})
+                    parsed_resume = json.loads(raw_resume) if isinstance(raw_resume, str) else raw_resume
+                    if isinstance(parsed_resume, dict) and isinstance(parsed_resume.get("structuredContent"), dict):
+                        parsed_resume = parsed_resume["structuredContent"]
+                    learned_procedures, _ = company_brain.extract_qualified_procedures(parsed_resume)
+                except Exception:
+                    learned_procedures = None
+            proc_block = company_brain.format_learned_procedures_block(learned_procedures)
+            if proc_block:
+                instructions += "\n\n" + proc_block
+        except Exception:
+            pass
+
     messages = [{"role": "system", "content": instructions}, *chat_context, task_entry]
     terminal_status(f"Using {args.provider}/{model} in {repo}", "model", stream=sys.stderr)
     tools = refresh_tools()
@@ -5086,17 +5213,57 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     verification_example = ""
     verification_script = ""
     verification_note = ""
+    verifier_error = ""
     verification_revision = -1
     probe_ok = None
     check_failure = False
     checked_revisions = {}
-    can_probe = "bash" in registered and not ws.projects
-    failed_probe = checkpoint.get("failed_verification_probe") if resume and checkpoint and patch_excerpts and can_probe else None
+    # Keep checkout identity independently of the eight detailed excerpts kept for the model.
+    verification_roots = set(checkpoint.get("verification_roots", ())) if checkpoint and resume else set()
+
+    def record_verification_roots(paths):
+        for name in paths:
+            try:
+                verification_roots.add(str(coding_verification.edit_root(ws, name)))
+            except (OSError, ValueError):
+                verification_roots.add("")
+        if checkpoint is not None:
+            checkpoint["verification_roots"] = sorted(verification_roots)
+
+    if patch_excerpts:
+        record_verification_roots(patch_excerpts)
+        record_verification_roots(checkpoint.get("edited_files", ()))
+
+    def probe_checkout():
+        if "bash" not in registered or ws.projects or len(verification_roots) != 1 or not patch_excerpts:
+            return None
+        # Always revalidate the path against the current workspace, including on resume.
+        try:
+            root = coding_verification.edit_root(ws, next(iter(patch_excerpts)))
+        except (OSError, ValueError):
+            return None
+        return root if str(root) in verification_roots else None
+
+    verification_root = probe_checkout()
+    failed_probe = checkpoint.get("failed_verification_probe") if resume and checkpoint and patch_excerpts else None
     if failed_probe:
         verification_attempted = True
-        verification_script = failed_probe["script"]
-        verification_example = failed_probe["example"]
-        probe_ok = False
+        if verification_root and failed_probe.get("checkout", str(ws.root)) == str(verification_root):
+            try:
+                coding_verification.validate_program(failed_probe["script"])
+            except coding_verification.InvalidProgram:
+                verification_pending = True
+            else:
+                verification_script = failed_probe["script"]
+                verification_example = failed_probe["example"]
+                probe_ok = False
+        else:
+            # An example written for a different directory can contain workspace-relative paths.
+            verification_pending = True
+        if verification_pending:
+            checkpoint.pop("failed_verification_probe", None)
+    elif resume and checkpoint and checkpoint.get("verifier_error") and patch_excerpts:
+        verification_attempted = verification_pending = True
 
     consecutive_progress = 0
     stalled_batches = 0
@@ -5218,9 +5385,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     max_slots = model_router.max_slots_for(raw_profile, cand_model)
                     model_prompt = prompt if step in {"steering", "conversation"} else with_saved_evidence(
                         notebook, prompt, tools, cand_profile.get("history_chars"), task_entry, args.task)
+                    if (cand_provider, cand_model) != (args.provider, model):
+                        model_prompt = fit_model_history(model_prompt, tools, cand_profile.get("history_chars"), message_receipts)
+
+                    def log_http_retry(error, retry, limit, delay):
+                        event("model_http_retry", step=step, provider=cand_provider, model=cand_model,
+                              http_status=error.status, reason=error.reason, retry=retry, delay_seconds=delay)
+                        terminal_status(f"  • {cand_provider}/{cand_model}: {error}. "
+                                        f"Retry {retry}/{limit} in {delay:.1f}s.", "info", stream=sys.stderr)
                     # Own the timeout budget here, including gateway timeouts. Each
                     # attempt gets a fresh stream parser. Tools run only after this returns.
-                    cand_profile = {**cand_profile, "defer_http_timeouts": True}
+                    cand_profile = {**cand_profile, "defer_http_timeouts": True, "on_http_retry": log_http_retry}
                     limit = 0 if has_more and fallback_on_timeout else MODEL_TIMEOUT_RETRIES
                     for retry in range(limit + 1):
                         try:
@@ -5230,8 +5405,21 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                                     return None, False, True
                                 if retry == 0:
                                     attempted += 1
-                                reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools,
-                                                              label, thinking, **options)
+                                try:
+                                    reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools,
+                                                                  label, thinking, **options)
+                                except HTTPStatusError as error:
+                                    if error.status != 400 or error.reason != "context length exceeded":
+                                        raise
+                                    smaller = fit_model_history(model_prompt, tools, len(json.dumps(model_prompt, ensure_ascii=False)) // 2,
+                                                                message_receipts, clip_latest=True)
+                                    if smaller is model_prompt:
+                                        raise
+                                    model_prompt = smaller
+                                    event("model_context_retry", step=step, provider=cand_provider, model=cand_model)
+                                    terminal_status("  • Retrying with a shorter tool history.", "info", stream=sys.stderr)
+                                    reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools,
+                                                                  label, thinking, **options)
                         except (TimeoutError, URLError, HTTPStatusError) as error:
                             if not model_timed_out(error) or retry == limit:
                                 raise
@@ -5263,8 +5451,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     event("model_fallback", step=step, provider=cand_provider, model=cand_model,
                           error=type(error).__name__, detail=str(error)[:160], remaining=remaining_count)
                     if has_more and next_target is not None:
+                        reason = str(error) if isinstance(error, HTTPStatusError) else type(error).__name__
+                        if is_auth_missing:
+                            credentials = config["profiles"][cand_provider]
+                            if credentials.get("key_env"):
+                                reason = f"API key unavailable. Use /key {cand_provider} or set {credentials['key_env']}"
+                            elif identity := credentials.get("mcp_auth"):
+                                reason = f"Sign-in unavailable. Use /mcp login {identity}"
+                            else:
+                                reason = "Authentication unavailable"
                         terminal_status(
-                            f"  • Fallback -> {next_target[0]}/{next_target[1]} ({cand_provider} unavailable: {type(error).__name__})",
+                            f"  • Fallback -> {next_target[0]}/{next_target[1]} ({cand_provider} unavailable: {reason})",
                             "info", stream=sys.stderr,
                         )
                     return "continue"
@@ -5371,7 +5568,10 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         nonlocal remaining_calls, probe_ok, verification_revision, verification_note
         if remaining_calls:
             remaining_calls -= 1
-            probe_ok, verification_note = coding_verification.probe(verification_script, ws.root, process, worker=background_edit)
+            probe_ok, verification_note = coding_verification.probe(verification_script, verification_root, process, worker=background_edit)
+            event("verification_probe", checkout=str(verification_root), passed=probe_ok)
+            if not probe_ok:
+                verification_note = f"Checkout {verification_root}\n{verification_note}"
         else:
             probe_ok = False
             verification_note = "The tool budget ended before the example could be checked on the current patch."
@@ -5381,7 +5581,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             if probe_ok:
                 checkpoint.pop("failed_verification_probe", None)
             else:
-                checkpoint["failed_verification_probe"] = {"script": verification_script, "example": verification_example}
+                checkpoint["failed_verification_probe"] = {"script": verification_script, "example": verification_example,
+                                                           "checkout": str(verification_root)}
 
     def review_due():
         return (not (plan or {}).get("advisory") and probe_ok is not False and bool(tracked_step) and tracked_step == task_plan.current_step(plan, outcome_records)
@@ -5568,6 +5769,10 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 return 1
             continue
         reopen_changed_blockers()
+        if verification_script and probe_checkout() != verification_root:
+            verification_script = ""
+            verification_pending = True
+            probe_ok = None
         if probe_ok is False and edit_revision != verification_revision:
             run_verification_probe()
             messages.append({"role": "user", "content": "Independent check on the current patch. "
@@ -5581,20 +5786,43 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             terminal_status("  Reserving the remaining steps for patch verification and repair.", "thinking", stream=sys.stderr)
         if verification_pending:
             verification_pending = False
+            verification_root = probe_checkout()
+            can_probe = verification_root is not None
             review_edits = {}
             for path, excerpts in patch_excerpts.items():
+                key = str((ws.root / path).relative_to(verification_root)) if can_probe else path
                 try:
-                    review_edits[path] = {"patch": ws.diff(path)[:2600], "latest_edit": excerpts[-1]}
+                    review_edits[key] = {"patch": ws.diff(path)[:2600], "latest_edit": excerpts[-1]}
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    review_edits[path] = excerpts
-            review_prompt = coding_verification.review_messages(args.task, review_edits, checks, can_probe)
+                    review_edits[key] = excerpts
+            review_prompt = coding_verification.review_messages(args.task, review_edits, checks, can_probe,
+                                                               str(verification_root) if can_probe else None)
+            if checkpoint is not None:
+                checkpoint.pop("verifier_error", None)
+            verifier_error = ""
             try:
-                review, _ = request_reply(repair_profile, model, review_prompt, [], "Choosing a verification example",
-                                          False, step="verification", stream_text=False)
-                verification_example, proposed = coding_verification.parse(review)
-                verification_script = proposed if can_probe else ""
+                for attempt in range(2):
+                    label = "Repairing the verification check" if attempt else "Choosing a verification example"
+                    review, _ = request_reply(repair_profile, model, review_prompt, [], label,
+                                              False, step="verification", stream_text=False)
+                    try:
+                        verification_example, proposed = coding_verification.parse(review)
+                        verification_script = proposed if can_probe else ""
+                        break
+                    except coding_verification.InvalidProgram as exc:
+                        if attempt:
+                            raise
+                        event("verification_program_rejected", error=str(exc))
+                        review_prompt.extend([
+                            {"role": "assistant", "content": review["content"]},
+                            {"role": "user", "content": f"Your verification program did not compile: {exc}. "
+                             "Return corrected JSON with the same intended check and valid, simple Python."},
+                        ])
             except (ValueError, OSError) as exc:
-                verification_note = f"Independent verification unavailable: {exc}"
+                verifier_error = str(exc)
+                verification_note = f"Independent verifier could not produce a check: {exc}"
+                if checkpoint is not None:
+                    checkpoint["verifier_error"] = verifier_error
             event("verification_review", level=verification, example=verification_example[:500])
             if verification_example:
                 terminal_status("  Verifying: " + verification_example, "tool", stream=sys.stderr)
@@ -5611,7 +5839,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             messages.append({"role": "user", "content": (
                 "Independent verification. " + verification_example + "\n" + verification_note
                 + ("\n" + "\n".join(project_results) if project_results else "")
-                + (" Report the observed result." if passed and not check_failure else
+                + (" Report that verification is unavailable. Resume to retry the checker." if verifier_error else
+                   " Report the observed result." if passed and not check_failure else
                    " Validate the expectation against the request and reproduce a discrepancy with your available tools before repairing. "
                    "Run the focused example and applicable approved checks after a repair. State explicitly anything unverified.")
             )})
@@ -5873,7 +6102,9 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 ])
                 continue
             if bash_baseline is not None:
-                discovered = coding_verification.capture_bash_edits(ws, bash_baseline)
+                touched = set()
+                discovered = coding_verification.capture_bash_edits(ws, bash_baseline, touched)
+                record_verification_roots(touched)
                 bash_baseline = None
                 if discovered:
                     edit_revision += 1
@@ -6064,6 +6295,9 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     if notebook and (prior := notebook.previous(signature)):
                         result += f" Prior observation: note-{prior}."
                 else:
+                    if name == "bash":
+                        # Reject invalid calls before recording an operation that may have run.
+                        validate_bash_command(**arguments)
                     seen.add(identity)
                     if session and session.pending is not None and (
                         name in {"apply_edit", "run_check", "bash", "mcp_use", "start_job", "update_job"}
@@ -6098,6 +6332,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                             checkpoint["edited_files"] = sorted(set(checkpoint.get("edited_files", [])) | ws.changed)[-32:]
                         if coding_repair and verification != "off":
                             path = arguments["path"]
+                            record_verification_roots([path])
                             snippet = {"old": arguments["old"][:1800], "new": arguments["new"][:2400]}
                             patch_excerpts[path] = [snippet]
                             if len(patch_excerpts) > 8:
@@ -6485,7 +6720,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 "Start with a finding from the evidence, or state specifically what the evidence cannot establish. "
                 "The tool phase is over. Describe what was accomplished, what was discovered, why the task stopped, "
                 "and the next concrete action or specific input required. Do not request tools or output tool-call markup. "
-                "A paused foreground task needs /continue unless a specific worker is still running. "
+                "A checkpoint or exhausted tool budget is a run state. Claim a missing permission only when "
+                "a tool or policy explicitly required it. Do not ask again for authorization already given. "
                 "Leave terminal status and checkpoint summaries to the harness. Report a PR or a CI run only "
                 "when a tool result confirms that specific PR or run. A local commit or workflow file alone "
                 "does not establish either. Report only what the evidence directly supports. Preserve exact identifiers and values. "
@@ -6550,6 +6786,9 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         notes = []
         if verification_pending or not verification_note:
             notes.append("Independent verification did not finish within the turn budget.")
+        elif verification_script and probe_checkout() != verification_root:
+            probe_ok = False
+            notes.append("The edited checkouts changed. Verify each checkout before completing the task.")
         elif verification_script:
             if edit_revision != verification_revision:
                 run_verification_probe()
@@ -6560,7 +6799,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             results, failed = verify_project_checks()
             check_failure = failed or verification_pending
             notes.extend(results)
-        event("verification_finished", probe_pass=probe_ok, project_check_failed=check_failure)
+        event("verification_finished", probe_pass=probe_ok, project_check_failed=check_failure, verifier_error=verifier_error)
+        check_failure |= bool(verifier_error)
         answer += "\n\nVerification\n" + "\n".join(notes)
     if answer:
         publication_reports = []
@@ -6627,7 +6867,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         pending = session.pending if session else None
         unfinished = bool(pending and (open_step or blocked_outcomes or summarized or check_failure or probe_ok is False or (background and report and report.get("approvals"))))
         if unfinished and not pending.get("stop_detail") and (check_failure or probe_ok is False):
-            pending.update(stop_reason="verification_incomplete", stop_detail="Verification is incomplete.")
+            pending.update(stop_reason="verification_incomplete",
+                           stop_detail=verification_note if verifier_error else "Verification is incomplete.")
         record_exchange(history, repo, args.task, answer, pending, unfinished=unfinished, resume=resume)
         if unfinished and report is None:
             terminal_status(pause_status(pending), "thinking", stream=sys.stderr)
@@ -6667,9 +6908,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     return 0 if answer and not open_step and not blocked_outcomes and probe_ok is not False and not check_failure and not (summarized and session and session.pending) else 1
 
 
-if __name__ == "__main__":
+def cli_main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["coding"]:
+        import coding_cli
+        return coding_cli.main(raw[1:])
     try:
-        sys.exit(main())
+        return main()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         terminal_status(f"coding-harness: {error}", "error", stream=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli_main())

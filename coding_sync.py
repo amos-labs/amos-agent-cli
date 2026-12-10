@@ -16,7 +16,10 @@ from jobs import ACTIVE, inspect_job, job_directory, read_job
 from services import HTTPStatusError, request
 from session import state_directory, write_private_json
 
-PLATFORM = "https://platform.custom.amoslabs.com"
+APP_PLATFORM = "https://app.amoslabs.com"
+LEGACY_PLATFORM = "https://platform.custom.amoslabs.com"
+PLATFORM_ORIGINS = frozenset({APP_PLATFORM, LEGACY_PLATFORM})
+PLATFORM = APP_PLATFORM
 ROUTE = "/api/v1/coding-jobs"
 TERMINAL = {"completed", "partial", "blocked", "cancelled", "interrupted", "awaiting_approval"}
 DESTINATION = "review-destination.json"
@@ -26,8 +29,25 @@ CONFLICT = "review-conflict.json"
 REJECTED = "review-rejected.json"
 
 
+def is_platform_origin(value):
+    if value in PLATFORM_ORIGINS:
+        return True
+    env_base = os.environ.get("AMOS_BASE_URL", "").strip().rstrip("/")
+    if env_base and value == env_base:
+        parsed = urlsplit(value)
+        return (parsed.scheme == "https" and bool(parsed.hostname) and not parsed.username
+                and not parsed.password and not parsed.path and not parsed.query and not parsed.fragment
+                and value == "https://" + parsed.netloc)
+    return False
+
+
+def default_platform():
+    env_base = os.environ.get("AMOS_BASE_URL", "").strip().rstrip("/")
+    return origin(env_base) if env_base else PLATFORM
+
+
 def origin(value):
-    if value == PLATFORM:
+    if is_platform_origin(value):
         return value
     parsed = urlsplit(value)
     if (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
@@ -57,14 +77,15 @@ def review_metadata(share_patch):
 
 
 def token_for(base, interactive=False):
-    if origin(base) != PLATFORM:
+    verified = origin(base)
+    if not is_platform_origin(verified):
         token = os.environ.get("AMOS_CODING_REVIEW_DEV_TOKEN")
         if not token:
             raise ValueError("Set AMOS_CODING_REVIEW_DEV_TOKEN for the loopback development server.")
         return token
     name = "amos-coding-review"
-    profile = {"issuer": PLATFORM, "url": PLATFORM + "/mcp",
-               "authorization_origin": "https://app.amoslabs.com",
+    profile = {"issuer": verified, "url": verified + "/mcp",
+               "authorization_origin": APP_PLATFORM,
                "scopes": ["coding_jobs:read", "coding_jobs:write"],
                "token_env": "AMOS_CODING_REVIEW_TOKEN"}
     if interactive and not os.environ.get(profile["token_env"]):
@@ -279,7 +300,7 @@ def sync_command(argv):
         parser.error("--platform requires --connect; --status is read-only")
     try:
         if args.connect:
-            connect(origin(args.platform or PLATFORM))
+            connect(origin(args.platform or default_platform()))
         if args.disconnect:
             with sync_lock():
                 (state_directory() / DESTINATION).unlink(missing_ok=True)

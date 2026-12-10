@@ -331,7 +331,28 @@ class Conversations:
     def fresh_name():
         return "chat-" + uuid4().hex[:10]
 
-    def enter(self, name, *, create=False, existing=False, remember=False, archive_current=False):
+    def choose_at_start(self, name):
+        path = self.directory / (name + ".json")
+        if not path.is_file():
+            candidates = (self.directory / (saved + ".json") for saved in self.names()
+                          if saved not in {"mail", "omarchy"} and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", saved))
+            path = max(candidates, key=lambda item: item.stat().st_mtime_ns, default=None)
+            if path is None:
+                return name
+            name = path.stem
+        while True:
+            choice = input(f"Continue conversation {name} [Enter] or start a new one [n]? ").strip().lower()
+            if choice in {"", "c", "continue"}:
+                return name
+            if choice in {"n", "new"}:
+                source = Session(path)
+                source.mode = "orchestrator"
+                target = self.enter(self.fresh_name(), create=True, remember=True, template=source)
+                self.guard.close()
+                return target.path.stem
+            print("Press Enter to continue or type n for a new conversation.")
+
+    def enter(self, name, *, create=False, existing=False, remember=False, archive_current=False, template=None):
         with ExitStack() as next_guard:
             try:
                 target = next_guard.enter_context(Session.open(name))
@@ -352,7 +373,7 @@ class Conversations:
             if existing and not target.path.exists():
                 raise ValueError(f"No active conversation named {name!r}. Use /chats.")
             if create:
-                source = self.current
+                source = template or self.current
                 target.mode = source.mode
                 target.last_agent = source.mode
                 target.repo = source.repo

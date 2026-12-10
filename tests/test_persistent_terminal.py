@@ -22,7 +22,7 @@ class PersistentTerminalTest(unittest.TestCase):
     def test_detach_mid_command_and_rejoin_same_conversation(self):
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
-            env = dict(os.environ, TERM="xterm-256color", XDG_STATE_HOME=temp, PROMPT_TOOLKIT_NO_CPR="1")
+            env = dict(os.environ, TERM="xterm-256color", XDG_STATE_HOME=temp, XDG_CONFIG_HOME=temp, PROMPT_TOOLKIT_NO_CPR="1")
             from unittest.mock import patch
             with patch.dict(os.environ, XDG_STATE_HOME=temp):
                 server = persistent_terminal.server()
@@ -47,7 +47,7 @@ class PersistentTerminalTest(unittest.TestCase):
 
             pid, fd = launch()
             try:
-                wait_for(lambda: b"qwen" in capture(), "missing live prompt")
+                wait_for(lambda: b"auto \xc2\xb7 " in capture(), "missing live prompt")
                 os.write(fd, b"!touch started && sleep 1 && echo once >> finished\r")
                 wait_for(lambda: (work / "started").exists(), "foreground command never began")
                 os.close(fd)

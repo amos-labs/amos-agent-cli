@@ -46,23 +46,38 @@ class TestMorningTriage(unittest.TestCase):
             "whoami": {
                 "tenant_id": "tenant-amos",
                 "tenant_slug": "amos-labs",
-                "sub": "user-rick",
+                "sub": "user-operator",
+                "name": "Alex",
                 "role": "owner",
                 "scopes": ["data:read"],
                 "companies": [
                     {"company": "Amos Labs", "slug": "amos-labs", "role": "owner", "current": True},
-                    {"company": "Nuvola Networks, Inc.", "slug": "nuvola-networks-inc", "role": "admin", "current": False},
+                    {"company": "Acme Academy", "slug": "acme-academy", "role": "admin", "current": False},
                 ],
             },
             "list_pending_operations": {"pending_operations": pending_ops if pending_ops is not None else [
                 {"id": "op-1", "verb": "delete_role", "review_summary": "Delete Role", "expires_at": "2026-12-04", "approval_url": "https://app.amoslabs.com/approvals/op-1"}
             ]},
             "list_mission_decisions": {"decisions": decisions if decisions is not None else [
-                {"decision_id": "dec-1", "mission_name": "Nuvola platform A1", "plain_english_reason": "Needs 900 credits", "decision_url": "https://app.amoslabs.com/mission-decisions/dec-1"}
+                {"decision_id": "dec-1", "mission_name": "Platform A1", "plain_english_reason": "Needs 900 credits", "decision_url": "https://app.amoslabs.com/mission-decisions/dec-1"}
             ]},
             "list_briefings": {"briefings": [{"id": "b-1", "title": "$100M ARR Plan"}]},
             "list_records": {"records": [{"data": {"title": "Adira Concepts", "stage": "proposal", "amount": 22500, "mrr": 448}}]},
-            "search_company_context": {"briefing": {"result": {"knowledge": {"company_records": {"records": 1328}, "documents": {"documents": 4}, "connections": {"providers": ["stripe", "nuvola"]}}}}},
+            "search_company_context": {"briefing": {"result": {"knowledge": {"company_records": {"records": 1328}, "documents": {"documents": 4}, "connections": {"providers": ["stripe"]}}}}},
+            "resume_company": {
+                "procedures": {
+                    "status": "available",
+                    "procedure_snapshot_sha256": "abc123sha256",
+                    "procedures": [
+                        {
+                            "id": "gene:recover-reserved-tool-boundary",
+                            "version": 1,
+                            "guidance": "guide",
+                            "statement": "Request the exact Run Contract boundary change before retrying.",
+                        }
+                    ],
+                }
+            },
         })
 
     def _fake_nuvola(self):
@@ -102,11 +117,13 @@ class TestMorningTriage(unittest.TestCase):
         )
         self.assertTrue(res["amos_ok"])
         self.assertTrue(res["nuvola_ok"])
-        self.assertEqual(set(res["cached_companies"]), {"Amos Labs", "Nuvola Networks, Inc."})
+        self.assertEqual(set(res["cached_companies"]), {"Amos Labs", "Acme Academy"})
         self.assertEqual(self.brain.active_company(), "tenant-amos")
-        self.assertIsNotNone(self.brain.get_company_cache("tenant-amos", now=now))
-        nuv = self.brain.get_company_cache("nuvola-networks-inc", now=now)
-        self.assertEqual(nuv["snapshot"]["headline"]["mrr_usd"], 25980.91)
+        amos_cached = self.brain.get_company_cache("tenant-amos", now=now)
+        self.assertIsNotNone(amos_cached)
+        self.assertEqual(amos_cached["snapshot"]["procedures"][0]["id"], "gene:recover-reserved-tool-boundary")
+        sec = self.brain.get_company_cache("acme-academy", now=now)
+        self.assertEqual(sec["snapshot"]["headline"]["mrr_usd"], 25980.91)
         open_inbox = self.brain.list_inbox(status="open")
         refs = {i["ref_id"] for i in open_inbox}
         self.assertIn("approval:op-1", refs)
@@ -137,7 +154,7 @@ class TestMorningTriage(unittest.TestCase):
         )
         self.assertFalse(res["amos_ok"])
         self.assertTrue(res["nuvola_ok"])
-        self.assertEqual(res["cached_companies"], ["Nuvola Networks, Inc."])
+        self.assertEqual(res["cached_companies"], ["Secondary Business"])
 
     def test_routine_is_due_wall_clock_at_time(self):
         routine = {"name": "morning_triage", "at_time": "07:30", "last_run": 0.0}

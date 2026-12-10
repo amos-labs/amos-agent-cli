@@ -306,6 +306,9 @@ def steer_job(directory, message, *, instruction_id=None):
         if instruction_id is not None and not accepts_remote_guidance(job):
             raise GuidanceClosed("The worker is no longer accepting remote guidance.")
         if job["status"] not in {"queued", "running"} or (directory / "finishing").exists():
+            if job["status"] == "partial":
+                raise GuidanceClosed("This job ended partial. Check job_status for its patch, checks and any "
+                                     "follow-up worker. Continue authorized verification from the saved patch.")
             raise GuidanceClosed("This job is no longer accepting guidance.")
         updates.append(message.strip() if instruction_id is None else {"id": instruction_id, "text": message.strip()})
         write_private_json(directory / "guidance.json", updates)
@@ -544,6 +547,7 @@ def run_worker(directory, lock_fd, execute):
                 with control_lock(directory):
                     check_cancel(directory)
                     save_job(directory, job, **result)
+                    maybe_export_verified_coding_trace(directory, job)
         except WaitingForAnswer:
             with control_lock(directory):
                 if (directory / "cancel").exists():
@@ -577,3 +581,59 @@ def expire_decision(directory, action):
         if job["status"] == "awaiting_decision" and b.get("action_id") == action and b["expires_at"] <= time():
             save_job(directory, job, status="blocked", detail="Database decision expired. Replay to request a new decision.")
         return job
+
+
+def maybe_export_verified_coding_trace(directory, job, *, trace_path=None):
+    """Export a Speed-3 organism trace with training_payload when a 3-stage coding job passes reviewer + sandboxed checks."""
+    if not isinstance(job, dict) or job.get("organism_trace_exported"):
+        return None
+    if not job.get("workflow_models") or job.get("status") != "completed" or job.get("verdict") != "APPROVE":
+        return None
+    verification = job.get("verification") or []
+    if not verification or not all(isinstance(r, dict) and r.get("status") == "passed" for r in verification):
+        return None
+    task_text = str(job.get("task") or "").strip()
+    assistant_text = str(job.get("result") or job.get("detail") or "").strip()
+    if not task_text or not assistant_text:
+        return None
+    import company_brain
+    tenant_id = (
+        str((job.get("continuity") or {}).get("tenant_id") or "").strip()
+        or str(((job.get("review_sync") or {}).get("destination") or {}).get("tenant_id") or "").strip()
+        or company_brain.resolve_active_tenant_id()
+    )
+    coding_pair = (job.get("workflow_models") or {}).get("coding") or [job.get("provider", ""), job.get("model", "")]
+    provider = str(coding_pair[0] if coding_pair else job.get("provider", ""))
+    model = str(coding_pair[1] if len(coding_pair) > 1 else job.get("model", ""))
+    checks = [{"node": str(r.get("command") or "check"), "status": "passed"} for r in verification]
+    checks.append({"node": "reviewer", "status": "passed"})
+    artifacts = [f"sha256:{job['patch_sha256']}"] if job.get("patch_sha256") else []
+    payload = {
+        "task_family": "amosd-coding-verified",
+        "user": task_text[:8000],
+        "assistant": assistant_text[:12000],
+        "target_kind": "verified-patch-review",
+        "deidentified": False,
+    }
+    rounds = job.get("correction_rounds") or []
+    if rounds and isinstance(rounds[-1], dict) and rounds[-1].get("findings"):
+        payload["rejection_reason"] = str(rounds[-1]["findings"])[:2000]
+    try:
+        record = company_brain.export_organism_trace(
+            episode_id=str(job.get("id") or ""),
+            tenant_id=tenant_id,
+            role="coding",
+            provider=provider,
+            model=model,
+            task=task_text,
+            energy_spent=max(10, len(job.get("stages") or {}) * 10),
+            verifier_outcome="passed",
+            checks=checks,
+            artifacts=artifacts,
+            training_payload=payload,
+            path=trace_path,
+        )
+        save_job(directory, job, organism_trace_exported=True)
+        return record
+    except Exception:
+        return None

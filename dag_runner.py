@@ -69,6 +69,8 @@ def _validate_acyclic(nodes):
         effort = _require_str(node.get("effort"), "node.effort", default="")
         if effort not in ("", "off", "low", "medium", "high"):
             raise ValueError(f"Invalid effort for node {name!r}: {effort!r}")
+        if not isinstance(node.get("optional", False), bool):
+            raise ValueError(f"Node {name!r} optional must be a boolean.")
         _require_int(node.get("energy_cost", 10), "node.energy_cost", minimum=0)
         deps = node.get("depends_on")
         if deps is not None:
@@ -152,6 +154,7 @@ class DAGStore:
                     provider TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
                     effort TEXT NOT NULL DEFAULT '',
+                    optional INTEGER NOT NULL DEFAULT 0,
                     depends_on TEXT NOT NULL DEFAULT '[]',
                     energy_cost INTEGER NOT NULL DEFAULT 10,
                     status TEXT NOT NULL DEFAULT 'pending',
@@ -173,6 +176,12 @@ class DAGStore:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column" not in str(exc).lower():
                             raise
+            if "optional" not in cols:
+                try:
+                    conn.execute("ALTER TABLE dag_nodes ADD COLUMN optional INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
@@ -182,6 +191,8 @@ class DAGStore:
         title = _require_str(title, "title").strip()
         objective = _require_str(objective, "objective", default="")
         tenant_id = _require_str(tenant_id, "tenant_id", default="").strip()
+        if not tenant_id:
+            tenant_id = company_brain.resolve_active_tenant_id(self.brain)
         if not title or not nodes:
             raise ValueError("A DAG requires a title and at least one node.")
         energy_budget = _require_int(energy_budget, "energy_budget", minimum=1)
@@ -205,9 +216,9 @@ class DAGStore:
                 conn.execute(
                     """
                     INSERT INTO dag_nodes(
-                        id, dag_id, name, kind, agent, task, repo, provider, model, effort, depends_on, energy_cost,
+                        id, dag_id, name, kind, agent, task, repo, provider, model, effort, optional, depends_on, energy_cost,
                         status, job_id, result_summary, inbox_item_id, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', '', ?)
                     """,
                     (
                         node_id,
@@ -220,6 +231,7 @@ class DAGStore:
                         _require_str(node.get("provider"), "node.provider", default="").strip(),
                         _require_str(node.get("model"), "node.model", default="").strip(),
                         _require_str(node.get("effort"), "node.effort", default=""),
+                        int(bool(node.get("optional", False))),
                         json.dumps(list(node.get("depends_on") or ())),
                         _require_int(node.get("energy_cost", 10), "node.energy_cost", minimum=0),
                         now,
@@ -235,7 +247,7 @@ class DAGStore:
             nodes = conn.execute("SELECT * FROM dag_nodes WHERE dag_id = ? ORDER BY rowid ASC", (dag_id,)).fetchall()
         return {
             **dict(dag),
-            "nodes": [{**dict(n), "depends_on": json.loads(n["depends_on"])} for n in nodes],
+            "nodes": [{**dict(n), "optional": bool(n["optional"]), "depends_on": json.loads(n["depends_on"])} for n in nodes],
         }
 
     def list_dags(self, *, active_only=False, limit=30):
@@ -250,8 +262,8 @@ class DAGStore:
         return [self.get_dag(r["id"]) for r in rows]
 
     def complete_node(self, dag_id, node_name, *, status="completed", result_summary="", extra_energy=0):
-        if status not in {"completed", "failed", "cancelled"}:
-            raise ValueError("Node completion status must be completed, failed, or cancelled.")
+        if status not in {"completed", "failed", "cancelled", "skipped"}:
+            raise ValueError("Node completion status must be completed, failed, cancelled, or skipped.")
         now = time()
         with self._connect() as conn:
             cur = conn.execute(
@@ -484,8 +496,11 @@ class DAGStore:
         for node in dag["nodes"]:
             if node["status"] != "pending":
                 continue
-            dep_states = [nodes_by_name[d]["status"] for d in node["depends_on"]]
-            if any(st in {"failed", "skipped", "cancelled"} for st in dep_states):
+            dep_nodes = [nodes_by_name[d] for d in node["depends_on"]]
+            if any(
+                dn["status"] in {"failed", "cancelled"} or (dn["status"] == "skipped" and not dn.get("optional"))
+                for dn in dep_nodes
+            ):
                 with self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute(
@@ -494,7 +509,10 @@ class DAGStore:
                         (current, node["id"]),
                     )
                 continue
-            if not all(st == "completed" for st in dep_states):
+            if not all(
+                dn["status"] == "completed" or (dn["status"] == "skipped" and dn.get("optional"))
+                for dn in dep_nodes
+            ):
                 continue
 
             # Node is READY!
@@ -562,13 +580,18 @@ class DAGStore:
         dag = self.get_dag(dag_id)
         states = {n["status"] for n in dag["nodes"]}
         if states <= TERMINAL_NODE_STATES:
-            final_status = "failed" if ("failed" in states or "cancelled" in states) else "completed"
+            non_optional_failures = any(
+                n["status"] in {"failed", "cancelled"} for n in dag["nodes"]
+            )
+            has_completed = any(n["status"] == "completed" for n in dag["nodes"])
+            final_status = "failed" if (non_optional_failures or not has_completed) else "completed"
+            effective_tenant_id = (dag.get("tenant_id") or "").strip() or company_brain.resolve_active_tenant_id(self.brain)
             with self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 cur = conn.execute(
-                    "UPDATE dags SET status = ?, updated_at = ? "
+                    "UPDATE dags SET status = ?, tenant_id = ?, updated_at = ? "
                     "WHERE id = ? AND status NOT IN ('completed', 'failed', 'budget_exhausted', 'cancelled')",
-                    (final_status, current, dag_id),
+                    (final_status, effective_tenant_id, current, dag_id),
                 )
             if cur.rowcount > 0:
                 dag = self.get_dag(dag_id)
@@ -586,16 +609,24 @@ class DAGStore:
                         "target_kind": "verified-synthesis",
                         "deidentified": False,
                     }
+                if final_status == "completed":
+                    trace_checks = [
+                        {"node": n["name"], "status": n["status"]}
+                        for n in dag["nodes"]
+                        if n["status"] != "skipped"
+                    ]
+                else:
+                    trace_checks = [{"node": n["name"], "status": n["status"]} for n in dag["nodes"]]
                 company_brain.export_organism_trace(
                     episode_id=dag_id,
-                    tenant_id=dag["tenant_id"],
+                    tenant_id=effective_tenant_id,
                     role="dag_orchestrator",
                     provider="amosd",
                     model="multi-agent-dag",
                     task=dag["objective"],
                     energy_spent=dag["energy_spent"],
                     verifier_outcome="passed" if final_status == "completed" else "failed",
-                    checks=[{"node": n["name"], "status": n["status"]} for n in dag["nodes"]],
+                    checks=trace_checks,
                     training_payload=training_payload,
                     path=trace_path,
                 )

@@ -188,7 +188,7 @@ class Phase4DagAndAmosdTest(unittest.TestCase):
         dag_id = self.dags.create_dag(
             "Real Dispatch Contract",
             "Verify persisted job & session schema",
-            [{"name": "inspect", "agent": "coding", "task": "Inspect files", "repo": str(self.root)}],
+            [{"name": "inspect", "agent": "coding", "task": "Inspect files", "effort": "high", "repo": str(self.root)}],
         )
         dag = self.dags.get_dag(dag_id)
         node = dag["nodes"][0]
@@ -207,6 +207,7 @@ class Phase4DagAndAmosdTest(unittest.TestCase):
         job_dir, entry = launched[0]
         self.assertEqual(entry.name, "harness.py")
         persisted_job = jobs.read_job(job_dir)
+        self.assertEqual(persisted_job["effort"], "high")
         for required_key in ("agent", "task", "repo", "provider", "model", "profiles", "orchestrator",
                              "github", "web", "mcp", "max_turns", "checks", "resume"):
             self.assertIn(required_key, persisted_job)

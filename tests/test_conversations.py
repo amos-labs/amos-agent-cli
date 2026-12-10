@@ -47,6 +47,39 @@ class ConversationTest(unittest.TestCase):
         self.assertIn("session experiment", output)
         self.assertNotIn("old answer", output)
 
+    def test_terminal_startup_choices_while_original_chat_is_open(self):
+        import harness
+
+        with (
+            patch.object(sys, "argv", ["agent"]),
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch.object(harness, "which", return_value="/usr/bin/tmux"),
+            patch.object(harness.persistent_terminal, "attach", side_effect=SystemExit) as attach,
+        ):
+            with patch("builtins.input", side_effect=AssertionError), self.assertRaises(SystemExit):
+                harness.main()
+            attach.assert_called_with("default", ["--session", "default"], control=False)
+            with Session.open("project") as original:
+                original.mode = "orchestrator"
+                original.repo = str(Path.cwd())
+                original.agent_models = {"orchestrator": {"provider": "amos-local", "model": "my-35b"}}
+                original.history = [{"role": "user", "content": "First turn"}, {"role": "assistant", "content": "Done"}]
+                original.save()
+                with patch("builtins.input", return_value=""), self.assertRaises(SystemExit):
+                    harness.main()
+                attach.assert_called_with("project", ["--session", "project"], control=False)
+                with patch("builtins.input", return_value="new"), self.assertRaises(SystemExit):
+                    harness.main()
+                name = Conversations().last()
+                self.assertTrue(name.startswith("chat-"))
+                attach.assert_called_with(name, ["--session", name], control=False)
+                with Session.open(name) as fresh:
+                    self.assertFalse(fresh.history)
+                    self.assertEqual(fresh.agent_models, original.agent_models)
+                    self.assertEqual(fresh.workspaces["orchestrator"], original.repo)
+                self.assertEqual(Session(original.path).history, original.history)
+
     def test_existing_partial_retry_grouped_and_completed_repetitions_preserved(self):
         with Session.open("default") as session:
             session.mode = "orchestrator"
@@ -79,6 +112,43 @@ class ConversationTest(unittest.TestCase):
         self.assertIn(f"{primary} (current)\n{other}\n", output)
         self.assertNotIn(f"{other} (current)\n{primary}\n", output)
         self.assertEqual(Session(state_directory() / "sessions/default.json").projects[str(primary)], [])
+
+    def test_project_agent_switch_and_restart_keep_the_selected_root(self):
+        from harness import Workspace
+
+        base = state_directory().parent
+        root = base / "code-projects"
+        cli = root / "amos-agent-cli"
+        sibling = root / "amos-agent"
+        cli.mkdir(parents=True)
+        sibling.mkdir()
+        with Session.open("default") as session:
+            session.workspaces.update(orchestrator=str(sibling), coding=str(cli))
+            session.mode = "coding"
+            session.save()
+
+        # Opening the existing conversation as the orchestrator uses the last
+        # foreground project. A subsequent /repo choice survives both switches.
+        output, errors = self.chat("/projects", f"/repo {root}", "/agent coding", "/projects",
+                                   "/agent orchestrator", "/projects", args=("--agent", "orchestrator"))
+        self.assertFalse(errors, errors)
+        self.assertIn(f"{cli} (current)", output)
+        self.assertEqual(output.count(f"{root} (current)"), 2)
+        with Session.open("default") as session:
+            session.mode = "orchestrator"
+            ws = Workspace(Path(session.repo), [], None, None)
+            for checkout in (sibling, cli):
+                file = checkout / "services.py"
+                file.write_text("old")
+                self.assertIn("old", ws.read_file(str(file), 1, 1))
+                ws.apply_edit(str(file), "old", "new")
+                self.assertEqual(file.read_text(), "new")
+            outside = base / "elsewhere.py"
+            with self.assertRaises(ValueError) as failed:
+                ws.apply_edit(str(outside), "", "new")
+            self.assertIn(str(root), str(failed.exception))
+            self.assertIn(str(outside), str(failed.exception))
+            self.assertFalse(outside.exists())
 
     def test_conflicts_keep_current_chat_and_history(self):
         with Session.open("busy") as busy:

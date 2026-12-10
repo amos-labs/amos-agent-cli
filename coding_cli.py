@@ -70,7 +70,7 @@ def start(args):
         raise ValueError("Choose a configured coding provider and supply --model if it has no default.")
     # Only explicit per-job overrides may send a CLI planning or review stage to another provider.
     effort = getattr(args, "effort", None)
-    if effort and not thinking_settings(profile, model).get("thinking_budgets"):
+    if effort and not (thinking_settings(profile, model).get("thinking_budgets") or thinking_settings(profile, model).get("native_reasoning_efforts")):
         raise ValueError("This provider has no configured effort levels.")
     workflow_models = {"coding": [args.provider, model], "reviewer": [args.provider, model]}
     if getattr(args, "plan", False):
@@ -144,6 +144,7 @@ def local_review(directory):
     """Return a bounded local view. Cloud sync decides separately what to share."""
     directory = Path(directory)
     job = jobs.inspect_job(directory)
+    jobs.maybe_export_verified_coding_trace(directory, job)
     summary = job.get("result") or job.get("detail") or job.get("progress") or ""
     patch = None
     patch_path = directory / "changes.patch"
