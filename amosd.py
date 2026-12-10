@@ -429,6 +429,18 @@ class Supervisor:
                 "final_output": {"assistant": payload["assistant"]},
                 "verified_outcome": "pass",
             }
+            rejected_attempt = str(payload.get("rejected_attempt") or "").strip()
+            critique = str(payload.get("checker_critique") or payload.get("rejection_reason") or "").strip()
+            if rejected_attempt:
+                body["initial_draft"] = {"assistant": rejected_attempt}
+                body["was_edited"] = True
+                body["decision"] = "repaired_after_checker_critique"
+                if critique:
+                    body["rationale"] = critique[:15000]
+            elif critique:
+                body["rationale"] = critique[:15000]
+            if payload.get("patch_sha256"):
+                body["receipt_hash"] = str(payload["patch_sha256"])[:200]
             try:
                 services.request(
                     base + "/api/v1/apps/episodes",

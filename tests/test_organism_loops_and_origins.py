@@ -274,6 +274,112 @@ class OrganismLoopsAndOriginsTest(unittest.TestCase):
             self.assertEqual(third, {"synced": 0, "cursor": 2})
             self.assertEqual(len(received), 1)
 
+    def test_frontier_checker_critique_and_qwen_repair_exports_and_syncs_dpo_episode(self):
+        (self.root / "amos.json").write_text(json.dumps({
+            "token": {"access_token": "opaque-tok", "tenant_id": "tenant-sovereign-coding"},
+            "client_id": "cid",
+            "saved_at": 9999999999.0,
+        }))
+        trace_file = self.root / "organism_traces.jsonl"
+        cursor_file = self.root / "organism_traces_cursor.json"
+
+        # 1) Interactive CLI harness coding turn where independent checker flagged an empty-list crash and Qwen repaired it
+        rec1 = company_brain.export_harness_coding_trace(
+            task="Fix payout summary crash in /home/devuser/app/payouts.py for alice@example.com with Bearer secret_token_123456789",
+            answer="Guarded empty payouts list before indexing payouts[0] and re-ran independent verification probe.",
+            final_patch="### payouts.py\n@@ -1,2 +1,4 @@\n+if not payouts:\n+    return 0\n return payouts[0]['amount']",
+            provider="amos-qwen",
+            model="qwen4-35b-a3b",
+            checks=[{"node": "independent_verification_probe", "status": "passed"}, {"node": "check_0", "status": "passed"}],
+            initial_failed_draft="### payouts.py\n@@ -1,1 +1,1 @@\n return payouts[0]['amount']",
+            checker_critique="Independent verification. payouts=[] should return 0.\nExample exited 1. IndexError: list index out of range",
+            checker_model="anthropic:claude-opus-4-6",
+            path=trace_file,
+        )
+        self.assertIsNotNone(rec1)
+        tp1 = rec1["training_payload"]
+        self.assertEqual(tp1["task_family"], "amosd-coding-checker-repair")
+        self.assertEqual(tp1["target_kind"], "recovery-transition")
+        self.assertTrue(tp1["deidentified"])
+        self.assertNotIn("secret_token_123456789", tp1["user"])
+        self.assertNotIn("alice@example.com", tp1["user"])
+        self.assertNotIn("/home/devuser", tp1["user"])
+        self.assertIn("IndexError", tp1["checker_critique"])
+        self.assertIn("payouts[0]", tp1["rejected_attempt"])
+
+        # 2) 3-stage detached coding workflow where frontier reviewer returned REQUEST_CHANGES before APPROVE
+        job_dir = self.root / "jobs" / "repairjob123"
+        job_dir.mkdir(parents=True)
+        job = {
+            "id": "repairjob123",
+            "status": "completed",
+            "verdict": "APPROVE",
+            "task": "Ensure webhook signature check rejects empty header",
+            "result": "Verified constant-time signature check and empty-header guard.\n\nReview\nAPPROVE",
+            "provider": "amos-qwen",
+            "model": "qwen4-35b-a3b",
+            "patch_sha256": "cafebabe5678",
+            "workflow_models": {
+                "planner": ["amos-qwen", "qwen4-35b-a3b"],
+                "coding": ["amos-qwen", "qwen4-35b-a3b"],
+                "reviewer": ["anthropic", "claude-opus-4-6"],
+            },
+            "correction_rounds": [
+                {
+                    "patch_sha256": "bad0001",
+                    "findings": "REQUEST_CHANGES\nMissing empty X-Signature guard before hmac.compare_digest.",
+                    "rejected_result": "Added hmac.compare_digest.",
+                    "rejected_patch": "@@ -10,1 +10,1 @@\n+hmac.compare_digest(sig, expected)",
+                }
+            ],
+            "stages": {"planner": {"status": "completed"}, "coding": {"status": "completed"}, "reviewer": {"status": "completed"}},
+            "verification": [{"command": "pytest -q", "status": "passed", "outcomes": ["webhook"]}],
+        }
+        jobs.save_job(job_dir, job)
+        rec2 = jobs.maybe_export_verified_coding_trace(job_dir, job, trace_path=trace_file)
+        self.assertIsNotNone(rec2)
+        tp2 = rec2["training_payload"]
+        self.assertEqual(tp2["task_family"], "amosd-coding-checker-repair")
+        self.assertTrue(tp2["deidentified"])
+        self.assertIn("hmac.compare_digest", tp2["rejected_attempt"])
+        self.assertEqual(tp2["checker_model"], "anthropic:claude-opus-4-6")
+
+        # 3) Verify sync_organism_traces forwards initial_draft + was_edited + rationale + receipt_hash to /api/v1/apps/episodes
+        received = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                received.append(json.loads(raw.decode()))
+                body = json.dumps({"ok": True}).encode()
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = _EpisodeServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        sup = amosd.Supervisor(brain=self.brain, dags=self.dags)
+        with patch.dict(os.environ, {"AMOS_ACCESS_TOKEN": "tok-repair"}):
+            res = sup.sync_organism_traces(trace_path=trace_file, cursor_path=cursor_file, platform_origin=origin)
+            self.assertEqual(res, {"synced": 2, "cursor": 2})
+        self.assertEqual(len(received), 2)
+        for ep in received:
+            self.assertEqual(ep["task_family"], "amosd-coding-checker-repair")
+            self.assertTrue(ep["was_edited"])
+            self.assertEqual(ep["decision"], "repaired_after_checker_critique")
+            self.assertIn("assistant", ep["initial_draft"])
+            self.assertTrue(len(ep["rationale"]) > 10)
+            self.assertTrue(len(ep["receipt_hash"]) >= 12)
+
 
 if __name__ == "__main__":
     unittest.main()
