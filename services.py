@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import subprocess
 from time import sleep
@@ -33,7 +34,14 @@ def thinking_profile(profile, model, effort):
     effort = effort or settings.get("default_effort", "medium")
     options = dict(profile.get("options", {}))
     options["chat_template_kwargs"] = {**options.get("chat_template_kwargs", {}), "enable_thinking": effort != "off"}
-    if budgets := settings.get("thinking_budgets"):
+    if native := settings.get("native_reasoning_efforts"):
+        if effort == "off":
+            options.pop("reasoning_effort", None)
+            options["chat_template_kwargs"].pop("reasoning_effort", None)
+        else:
+            options["reasoning_effort"] = native[effort]
+            options["chat_template_kwargs"]["reasoning_effort"] = native[effort]
+    elif budgets := settings.get("thinking_budgets"):
         budget = 0 if effort == "off" else budgets[effort]
         options["reasoning_budget_tokens"] = budget
         options["max_tokens"] = options.get("max_tokens", 4096) + budget
@@ -51,8 +59,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class HTTPStatusError(ValueError):
-    def __init__(self, host, status, *, retry_after=None):
-        super().__init__(f"{host} returned HTTP {status}")
+    def __init__(self, host, status, *, retry_after=None, reason=""):
+        super().__init__(f"{host} returned HTTP {status}" + (f" ({reason})" if reason else ""))
+        self.reason = reason
         self.host = host
         self.status = status
         self.retry_after = retry_after
@@ -60,6 +69,32 @@ class HTTPStatusError(ValueError):
     @property
     def retryable(self):
         return self.status in RETRYABLE_STATUSES
+
+
+def provider_error_reason(body):
+    """Extract diagnostic categories without logging provider echoes of user input."""
+    try:
+        error = json.loads(body)["error"]
+    except (ValueError, KeyError, TypeError, UnicodeError):
+        return ""
+    if not isinstance(error, dict):
+        return ""
+    message = str(error.get("message", "")).lower()
+    if error.get("code") in ("spend_cap_exceeded", "spending_limit_exceeded") or any(
+        word in message for word in ("spend cap", "spending cap", "spending limit", "spend limit")
+    ):
+        return "spend cap"
+    if error.get("type") == "exceed_context_size_error" or (
+        "context" in message and any(word in message for word in ("exceed", "too long", "too large", "context length limit"))
+    ):
+        return "context length exceeded"
+    if any(word in message for word in ("overloaded", "high demand", "capacity")):
+        return "provider capacity"
+    for field in ("status", "code", "type"):
+        value = error.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z_]{2,64}", value):
+            return value
+    return ""
 
 
 def _parse_retry_after(headers):
@@ -83,7 +118,8 @@ def _retry_delay(attempt, retry_after=None, *, backoff_base=0.5, max_backoff=8.0
 
 
 def request(url, payload=None, headers=None, *, events=None, timeout=90, method=None,
-            retries=0, backoff_base=0.5, max_backoff=8.0, retry_timeouts=False, defer_http_timeouts=False):
+            retries=0, backoff_base=0.5, max_backoff=8.0, retry_timeouts=False, defer_http_timeouts=False,
+            on_http_retry=None):
     endpoint = urllib.parse.urlsplit(url)
     if endpoint.username or endpoint.password or (
         endpoint.scheme != "https" and
@@ -136,14 +172,24 @@ def request(url, payload=None, headers=None, *, events=None, timeout=90, method=
                 return json.loads(data) if data else None, response.headers
         except urllib.error.HTTPError as error:
             retry_after = _parse_retry_after(getattr(error, "headers", None))
-            exc = HTTPStatusError(endpoint.hostname, error.code, retry_after=retry_after)
+            try:
+                reason = provider_error_reason(error.read(8192))
+            except OSError:
+                reason = ""
+            finally:
+                error.close()
+            exc = HTTPStatusError(endpoint.hostname, error.code, retry_after=retry_after, reason=reason)
             if defer_http_timeouts and exc.status in {408, 504}:
                 raise exc from None
-            if attempt + 1 < attempts and exc.retryable and not emitted_events:
-                sleep(_retry_delay(attempt, retry_after, backoff_base=backoff_base, max_backoff=max_backoff))
+            if (attempt + 1 < attempts and exc.retryable and reason != "spend cap" and not emitted_events
+                    and (retry_after is None or retry_after <= max_backoff)):
+                delay = _retry_delay(attempt, retry_after, backoff_base=backoff_base, max_backoff=max_backoff)
+                if on_http_retry:
+                    on_http_retry(exc, attempt + 1, attempts - 1, delay)
+                sleep(delay)
                 continue
             raise exc from None
-        except (TimeoutError, urllib.error.URLError) as error:
+        except (TimeoutError, ConnectionResetError, urllib.error.URLError) as error:
             is_timeout = isinstance(error, TimeoutError) or (
                 isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
             )
@@ -152,6 +198,8 @@ def request(url, payload=None, headers=None, *, events=None, timeout=90, method=
             if attempt + 1 < attempts and not emitted_events:
                 sleep(_retry_delay(attempt, backoff_base=backoff_base, max_backoff=max_backoff))
                 continue
+            if isinstance(error, ConnectionResetError) and not emitted_events:
+                raise urllib.error.URLError(error) from error
             raise
 
 
@@ -340,6 +388,8 @@ def _chat_anthropic(profile, model, messages, tools, on_delta=None):
 
     url = profile["url"].rstrip("/") + "/messages"
     req_options = {"retries": profile.get("retries", 2)}
+    if profile.get("on_http_retry"):
+        req_options["on_http_retry"] = profile["on_http_retry"]
     if profile.get("defer_http_timeouts"):
         req_options["defer_http_timeouts"] = True
     if profile.get("timeout_seconds"):
@@ -427,11 +477,16 @@ def chat(profile, model, messages, tools, on_delta=None):
         return _chat_anthropic(profile, model, messages, tools, on_delta=on_delta)
     headers = {}
     if oauth := profile.get("oauth"):
-        from oauth import load_token
+        from oauth import AMOS_PLATFORM_ORIGINS, load_token
         name, identity = oauth
         inference = urllib.parse.urlsplit(profile["url"])
         issuer = urllib.parse.urlsplit(identity["url"])
-        if (inference.scheme, inference.netloc) != (issuer.scheme, issuer.netloc):
+        same_origin = (inference.scheme, inference.netloc) == (issuer.scheme, issuer.netloc)
+        both_amos_platform = (
+            f"{inference.scheme}://{inference.netloc}" in AMOS_PLATFORM_ORIGINS
+            and f"{issuer.scheme}://{issuer.netloc}" in AMOS_PLATFORM_ORIGINS
+        )
+        if not (same_origin or both_amos_platform):
             raise ValueError("The hosted API and OAuth connection must have the same origin.")
         headers["Authorization"] = "Bearer " + load_token(name, identity)
     elif profile.get("key_env"):
@@ -445,15 +500,24 @@ def chat(profile, model, messages, tools, on_delta=None):
         payload["tools"] = tools
     url = profile["url"].rstrip("/") + "/chat/completions"
     options = {"retries": profile.get("retries", 2)}
+    if profile.get("on_http_retry"):
+        options["on_http_retry"] = profile["on_http_retry"]
     if profile.get("defer_http_timeouts"):
         options["defer_http_timeouts"] = True
     if profile.get("timeout_seconds"):
         options["timeout"] = profile["timeout_seconds"]
     expected = profile.get("expected_served_model")
+    if isinstance(expected, (list, tuple, set)):
+        expected_allowed = tuple(str(item) for item in expected if item)
+    elif expected:
+        expected_allowed = (str(expected),)
+    else:
+        expected_allowed = ()
 
     def checked(message, served):
-        if expected and served != expected:
-            raise ValueError(f"AMOS served {served or 'an unidentified model'} instead of {expected}.")
+        if expected_allowed and served not in expected_allowed:
+            label = expected if isinstance(expected, str) else " or ".join(expected_allowed)
+            raise ValueError(f"AMOS served {served or 'an unidentified model'} instead of {label}.")
         return {**message, "served_model": served} if served else message
 
     def from_json(result):

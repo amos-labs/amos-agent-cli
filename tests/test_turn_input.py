@@ -107,6 +107,12 @@ class InteractiveControlsTest(unittest.TestCase):
                 self.assertEqual(controls.take_updates(), [expected])
 
     def test_ordinary_message_while_the_orchestrator_is_inside_a_model_call(self):
+        self.check_orchestrator_interruption()
+
+    def test_live_prompt_on_an_already_noncanonical_terminal(self):
+        self.check_orchestrator_interruption(noncanonical=True)
+
+    def check_orchestrator_interruption(self, *, noncanonical=False):
         with tempfile.TemporaryDirectory() as home:
             work = Path(home) / "work"
             work.mkdir()
@@ -115,6 +121,9 @@ class InteractiveControlsTest(unittest.TestCase):
                 env = dict(os.environ, AMOS_STATE_DIR=home, TERM="xterm-256color", NO_COLOR="1",
                            PROMPT_TOOLKIT_NO_CPR="1")
                 termios.tcsetwinsize(0, (30, 120))
+                if noncanonical:
+                    import tty
+                    tty.setraw(0)
                 os.execve(sys.executable, [sys.executable, __file__, "--orchestrator-fixture", str(work)], env)
 
             transcript = bytearray()
@@ -132,13 +141,43 @@ class InteractiveControlsTest(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail("The first foreground task did not start.")
                     time.sleep(.02)
-                os.write(fd, b"Who owns the report?\r")
+                os.write(fd, b"Who owns the report?")
+                until("› Who owns the report?".encode())
+                def publish_question(number, marker):
+                    folder = Path(home) / "jobs" / "aaaa1111bbbb"
+                    folder.mkdir(parents=True, exist_ok=True)
+                    question = {"id": f"q{number}", "text": "Diagnostic detail. " * 16 + marker}
+                    data = {"id": folder.name, "owner": "default", "agent": "coding", "repo": str(work),
+                            "task": "Check the patch", "updated": time.time(),
+                            "status": "awaiting_answer", "questions": [question]}
+                    tmp = folder / "pending"
+                    tmp.write_text(json.dumps(data))
+                    tmp.replace(folder / "job.json")
+                if not noncanonical:
+                    publish_question(1, "Which database should verify the patch?")
+                    until(b"Which database should verify the patch?")
+                    until(b"/jobs answer aaaa1111bbbb q1 YOUR ANSWER")
+                os.write(fd, b"\r")
                 until(b"The preview team owns the report.")
+                if not noncanonical:
+                    publish_question(2, "Which check should run next?")
+                    until(b"/jobs answer aaaa1111bbbb q2 YOUR ANSWER")
+                    self.assertEqual(transcript.count(b"Which database should verify the patch?"), 1)
+                if noncanonical:
+                    (work / "investigating").unlink()
+                    os.write(fd, b"/continue\r")
+                    deadline = time.monotonic() + 8
+                    while not (work / "investigating").exists():
+                        if time.monotonic() >= deadline:
+                            self.fail("The interrupted task did not resume.")
+                        time.sleep(.02)
+                    os.write(fd, b"\x03")
+                    until(b"Stopped.")
                 os.write(fd, b"/quit\r")
                 self.assertEqual(os.waitpid(pid, 0)[1], 0)
                 state = json.loads((Path(home) / "sessions/default.json").read_text())
                 self.assertEqual(state["checkpoints"]["orchestrator"]["task"], "Prepare the preview report.")
-                self.assertIn("Who owns the report?", state["history"][-2]["content"])
+                self.assertTrue(any("Who owns the report?" in entry["content"] for entry in state["history"]))
             finally:
                 try:
                     if os.waitpid(pid, os.WNOHANG)[0] == 0:
@@ -156,8 +195,8 @@ class InteractiveControlsTest(unittest.TestCase):
                 pid, fd = pty.fork()
                 if pid == 0:
                     termios.tcsetwinsize(0, (24, 80))
-                    env = dict(os.environ, TERM="xterm-256color", XDG_STATE_HOME=temp, NO_COLOR="1")
-                    os.execve(sys.executable, [sys.executable, str(ROOT / "harness.py"), "--direct", "--repo", temp], env)
+                    env = dict(os.environ, TERM="xterm-256color", XDG_STATE_HOME=temp, XDG_CONFIG_HOME=temp, NO_COLOR="1")
+                    os.execve(sys.executable, [sys.executable, str(ROOT / "harness.py"), "--direct", "--session", "default", "--repo", temp], env)
                 return pid, fd
 
             def until(fd, marker):
@@ -170,7 +209,7 @@ class InteractiveControlsTest(unittest.TestCase):
 
             pid, fd = start()
             try:
-                until(fd, b"qwen3.8-27b")
+                until(fd, b"auto \xc2\xb7 ")
                 os.write(fd, b"unfinished cross-project note")
                 until(fd, b"cross-project note")
                 os.kill(pid, signal.SIGHUP)

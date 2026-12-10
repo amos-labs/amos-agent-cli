@@ -1,6 +1,7 @@
-"""Daily morning triage and read-only AMOS + Nuvola live sync into local CompanyBrain."""
+"""Daily morning triage and read-only AMOS + connected MCP live sync into local CompanyBrain."""
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 from time import time
@@ -17,13 +18,6 @@ DEFAULT_WORKSPACE_ROOT = Path.home() / "Work" / "code-projects"
 
 def _load_default_config():
     return model_router.load_providers_config(HERE / "providers.json")
-KEY_REPOS = (
-    "amos-agent-cli",
-    "amos-managed-platform",
-    "nuvola_academy",
-    "amos-desktop",
-    "amos-organism",
-)
 
 
 def _parse_mcp_payload(raw):
@@ -67,7 +61,7 @@ def _connect_mcp(name, config):
 
 
 def fetch_live_amos_state(config=None, *, client=None):
-    """Read-only sync from AMOS Managed Platform MCP."""
+    """Read-only sync from AMOS Managed Platform MCP, including opt-in learned procedures."""
     errors = []
     if client is None:
         try:
@@ -89,6 +83,8 @@ def fetch_live_amos_state(config=None, *, client=None):
         {"query": "company overview priorities pipeline pending approvals", "limit": 4},
         errors,
     )
+    resume = _safe_mcp_call(client, "resume_company", {"include_procedures": True}, errors)
+    procedures, procedure_snapshot_sha256 = company_brain.extract_qualified_procedures(resume)
 
     return {
         "ok": True,
@@ -100,23 +96,28 @@ def fetch_live_amos_state(config=None, *, client=None):
         "briefings": (briefings or {}).get("briefings", []) if isinstance(briefings, dict) else [],
         "deals": (deals or {}).get("records", []) if isinstance(deals, dict) else [],
         "briefing_summary": ((context or {}).get("briefing") or {}).get("result", {}) if isinstance(context, dict) else {},
+        "procedures": procedures,
+        "procedure_snapshot_sha256": procedure_snapshot_sha256,
         "errors": errors,
     }
 
 
 def fetch_live_nuvola_state(config=None, *, client=None):
-    """Read-only sync from Nuvola MCP."""
+    """Optional read-only sync from a secondary business MCP when configured in providers.local.json."""
     errors = []
+    cfg = config if config is not None else _load_default_config()
     if client is None:
+        if not ((cfg or {}).get("mcp") or {}).get("nuvola"):
+            return {"ok": False, "skipped": True, "errors": []}
         try:
-            client = _connect_mcp("nuvola", config if config is not None else _load_default_config())
+            client = _connect_mcp("nuvola", cfg)
         except Exception as exc:
             return {"ok": False, "errors": [f"connect: {exc}"]}
 
     snapshot = _safe_mcp_call(client, "business_snapshot", {"include_metrics": False, "refresh": False}, errors)
     recs = _safe_mcp_call(client, "business_recommendations", {"action": "list", "status": "open"}, errors)
     if not isinstance(snapshot, dict) and not isinstance(recs, dict):
-        return {"ok": False, "errors": errors or ["nuvola returned no data"]}
+        return {"ok": False, "errors": errors or ["secondary MCP returned no data"]}
 
     return {
         "ok": True,
@@ -126,14 +127,24 @@ def fetch_live_nuvola_state(config=None, *, client=None):
     }
 
 
-def scan_workspace_repos(workspace_root=None, repo_names=KEY_REPOS):
-    """Read-only git status summary across key local repositories."""
+def scan_workspace_repos(workspace_root=None, repo_names=None, *, config=None):
+    """Read-only git status summary across local workspace repositories."""
     root = Path(workspace_root) if workspace_root is not None else DEFAULT_WORKSPACE_ROOT
     if not root.is_dir():
         return []
+    if repo_names is None:
+        configured = ((config or {}).get("triage") or {}).get("repos")
+        if isinstance(configured, (list, tuple)) and configured:
+            candidates = [root / str(name) for name in configured]
+        else:
+            try:
+                candidates = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))[:25]
+            except OSError:
+                return []
+    else:
+        candidates = [root / str(name) for name in repo_names]
     results = []
-    for name in repo_names:
-        repo = root / name
+    for repo in candidates:
         if not (repo / ".git").exists():
             continue
         try:
@@ -153,7 +164,7 @@ def scan_workspace_repos(workspace_root=None, repo_names=KEY_REPOS):
         ahead = "ahead " in header
         behind = "behind " in header
         if dirty > 0 or ahead or behind:
-            results.append({"repo": name, "branch": header, "dirty_files": dirty})
+            results.append({"repo": repo.name, "branch": header, "dirty_files": dirty})
     return results
 
 
@@ -171,9 +182,51 @@ def _resolve_stale_platform_inbox(brain, *, source, kind, active_refs):
     return resolved
 
 
+def _resolve_secondary_company_identity(cfg, amos_state, snap):
+    triage_cfg = (cfg or {}).get("triage") or {}
+    slug = str(triage_cfg.get("secondary_tenant_slug") or snap.get("slug") or "").strip()
+    name = str(triage_cfg.get("secondary_company_name") or snap.get("company_name") or "").strip()
+    role = "admin"
+    if amos_state.get("ok"):
+        companies = amos_state["identity"].get("companies") or []
+        matched = None
+        if slug:
+            matched = next((c for c in companies if c.get("slug") == slug), None)
+        if matched is None:
+            matched = next((c for c in companies if not c.get("current")), None)
+        if isinstance(matched, dict):
+            slug = slug or str(matched.get("slug") or "").strip()
+            name = name or str(matched.get("company") or "").strip()
+            role = str(matched.get("role") or role).strip()
+    slug = slug or "secondary-business"
+    name = name or "Secondary Business"
+    return slug, name, role
+
+
+def _resolve_operator_name(cfg, amos_identity=None):
+    env_name = os.environ.get("AMOS_OPERATOR_NAME", "").strip()
+    if env_name:
+        return env_name
+    cfg_name = str(((cfg or {}).get("triage") or {}).get("operator_name") or "").strip()
+    if cfg_name:
+        return cfg_name
+    if isinstance(amos_identity, dict):
+        user_obj = amos_identity.get("user") if isinstance(amos_identity.get("user"), dict) else {}
+        for candidate in (
+            amos_identity.get("name"),
+            user_obj.get("name"),
+            amos_identity.get("email"),
+            user_obj.get("email"),
+        ):
+            text = str(candidate or "").strip()
+            if text:
+                return text.split("@", 1)[0]
+    return "the operator"
+
+
 def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_client=None,
                        workspace_root=None, now=None):
-    """Sync live read-only AMOS + Nuvola snapshots and platform alerts into CompanyBrain."""
+    """Sync live read-only AMOS + optional secondary MCP snapshots and alerts into CompanyBrain."""
     brain = brain if brain is not None else company_brain.CompanyBrain()
     current = float(time() if now is None else now)
     expires = current + company_brain.MAX_CACHE_TTL_SECONDS
@@ -181,7 +234,7 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
 
     amos = fetch_live_amos_state(cfg, client=amos_client)
     nuvola = fetch_live_nuvola_state(cfg, client=nuvola_client)
-    repos = scan_workspace_repos(workspace_root=workspace_root)
+    repos = scan_workspace_repos(workspace_root=workspace_root, config=cfg)
 
     cached_companies = []
     enqueued_alerts = 0
@@ -195,7 +248,12 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
         role = str(ident.get("role") or "member").strip()
         scopes = list(ident.get("scopes") or [])
         companies = ident.get("companies") or []
-        company_name = next((c.get("company") for c in companies if c.get("current")), None) or ident.get("tenant_slug") or tenant_id
+        company_name = (
+            next((c.get("company") for c in companies if c.get("current")), None)
+            or ident.get("tenant_name")
+            or ident.get("tenant_slug")
+            or tenant_id
+        )
 
         deals_compact = []
         for rec in amos.get("deals") or []:
@@ -213,11 +271,13 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
         briefings = amos.get("briefings") or []
         brief_res = amos.get("briefing_summary") or {}
         knowledge = brief_res.get("knowledge") or {}
+        procedures = amos.get("procedures") or []
 
         amos_snapshot = {
             "source": "live_mcp_sync",
             "synced_at": datetime.fromtimestamp(current).isoformat(timespec="seconds"),
             "slug": ident.get("tenant_slug", ""),
+            "operator_name": _resolve_operator_name(cfg, ident),
             "companies": [{"company": c.get("company"), "slug": c.get("slug"), "role": c.get("role")} for c in companies],
             "records_count": (knowledge.get("company_records") or {}).get("records"),
             "documents_count": (knowledge.get("documents") or {}).get("documents"),
@@ -245,6 +305,8 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
             ],
             "active_briefings": [{"id": b.get("id"), "title": b.get("title")} for b in briefings[:10]],
             "deals": deals_compact,
+            "procedures": procedures,
+            "procedure_snapshot_sha256": amos.get("procedure_snapshot_sha256", ""),
         }
         brain.store_company_cache(
             tenant_id=tenant_id,
@@ -320,20 +382,13 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
         latest_week = recs[0].get("report_week") if recs else None
         latest_recs = [r for r in recs if r.get("report_week") == latest_week] if latest_week else recs[:5]
 
-        nuvola_role = "admin"
-        nuvola_name = "Nuvola Networks, Inc."
-        if amos.get("ok"):
-            for comp in amos["identity"].get("companies") or []:
-                if comp.get("slug") == "nuvola-networks-inc":
-                    nuvola_role = comp.get("role") or "admin"
-                    nuvola_name = (comp.get("company") or nuvola_name).strip()
-                    break
+        sec_slug, sec_name, sec_role = _resolve_secondary_company_identity(cfg, amos, snap)
 
-        nuvola_snapshot = {
+        secondary_snapshot = {
             "source": "live_mcp_sync",
             "synced_at": datetime.fromtimestamp(current).isoformat(timespec="seconds"),
             "generated_at": snap.get("generated_at", ""),
-            "slug": "nuvola-networks-inc",
+            "slug": sec_slug,
             "headline": {
                 "mrr_usd": round(float(headline.get("mrr_cents", 0)) / 100.0, 2),
                 "prior_mrr_usd": round(float(headline.get("prior_mrr_cents", 0)) / 100.0, 2),
@@ -360,19 +415,19 @@ def sync_company_brain(brain=None, *, config=None, amos_client=None, nuvola_clie
             ],
         }
         brain.store_company_cache(
-            tenant_id="nuvola-networks-inc",
-            company_name=nuvola_name,
+            tenant_id=sec_slug,
+            company_name=sec_name,
             user_id=user_id,
-            role=nuvola_role,
+            role=sec_role,
             scopes=["business_snapshot:read", "business_recommendations:read"],
-            snapshot=nuvola_snapshot,
+            snapshot=secondary_snapshot,
             issued_at=current,
             expires_at=expires,
-            cache_id=f"nuvola-sync-{int(current)}",
+            cache_id=f"secondary-sync-{int(current)}",
             verified_signature=False,
             now=current,
         )
-        cached_companies.append(nuvola_name)
+        cached_companies.append(sec_name)
 
     return {
         "synced_at": current,
@@ -405,30 +460,37 @@ def format_morning_triage_brief(brain, sync_result, *, now=None):
     else:
         lines.append("  - None open.")
 
-    nuvola_cache = brain.get_company_cache("nuvola-networks-inc", now=current)
-    if nuvola_cache:
-        snap = nuvola_cache.get("snapshot") or {}
-        h = snap.get("headline") or {}
-        lines.append(
-            f"Nuvola Pulse: MRR ${h.get('mrr_usd', 0):,.2f} | Cash MTD ${h.get('cash_mtd_usd', 0):,.2f} | "
-            f"7d members +{h.get('new_members_7d', 0)}/-{h.get('ended_members_7d', 0)} "
-            f"(involuntary {h.get('involuntary_7d', 0)}) | Past due: {h.get('past_due', 0)} | Overdue inv: {h.get('overdue_count', 0)}"
-        )
-        latest_recs = snap.get("open_recommendations_latest") or []
-        if latest_recs:
-            rec_summary = "; ".join(f"{r.get('id')}: {r.get('title')}" for r in latest_recs[:3])
-            lines.append(f"  Top open recs: {rec_summary}")
-
     active_tid = brain.active_company()
+    for comp in brain.list_companies(include_expired=False, now=current):
+        tid = comp.get("tenant_id")
+        if not tid or tid == active_tid:
+            continue
+        sec_cache = brain.get_company_cache(tid, now=current)
+        snap = (sec_cache or {}).get("snapshot") or {}
+        h = snap.get("headline")
+        if isinstance(h, dict):
+            label = comp.get("company_name") or tid
+            lines.append(
+                f"{label} Pulse: MRR ${h.get('mrr_usd', 0):,.2f} | Cash MTD ${h.get('cash_mtd_usd', 0):,.2f} | "
+                f"7d members +{h.get('new_members_7d', 0)}/-{h.get('ended_members_7d', 0)} "
+                f"(involuntary {h.get('involuntary_7d', 0)}) | Past due: {h.get('past_due', 0)} | Overdue inv: {h.get('overdue_count', 0)}"
+            )
+            latest_recs = snap.get("open_recommendations_latest") or []
+            if latest_recs:
+                rec_summary = "; ".join(f"{r.get('id')}: {r.get('title')}" for r in latest_recs[:3])
+                lines.append(f"  Top open recs: {rec_summary}")
+
     amos_cache = brain.get_company_cache(active_tid, now=current) if active_tid else None
-    if amos_cache and active_tid != "nuvola-networks-inc":
+    if amos_cache:
         snap = amos_cache.get("snapshot") or {}
-        deals = [d for d in (snap.get("deals") or []) if d.get("stage") in {"proposal", "qualified"}]
-        lines.append(
-            f"AMOS Labs Pulse: {snap.get('pending_approvals_count', 0)} pending approvals, "
-            f"{snap.get('open_mission_decisions_count', 0)} mission decisions, "
-            f"{len(deals)} open pipeline deals"
-        )
+        if "pending_approvals_count" in snap:
+            label = amos_cache.get("company_name") or active_tid
+            deals = [d for d in (snap.get("deals") or []) if d.get("stage") in {"proposal", "qualified"}]
+            lines.append(
+                f"{label} Pulse: {snap.get('pending_approvals_count', 0)} pending approvals, "
+                f"{snap.get('open_mission_decisions_count', 0)} mission decisions, "
+                f"{len(deals)} open pipeline deals"
+            )
 
     initiatives = brain.list_initiatives(status="active", limit=6)
     lines.append(f"Active Initiatives ({len(initiatives)}):")
@@ -478,11 +540,12 @@ def run_morning_triage(brain=None, *, supervisor=None, dags=None, config=None,
         now=current,
     )
     brief_text = format_morning_triage_brief(brain, sync_result, now=current)
+    active_tid = brain.active_company()
     inbox_id = brain.enqueue_decision(
         source="amosd:morning_triage",
         kind="morning_triage",
         priority="normal",
-        tenant_id=brain.active_company(),
+        tenant_id=active_tid,
         ref_id=f"triage:{date_str}",
         title=f"AMOS Morning Triage ({date_str})",
         detail=brief_text[:1950],
@@ -499,11 +562,17 @@ def run_morning_triage(brain=None, *, supervisor=None, dags=None, config=None,
         if existing_dag_id:
             synthesis_dag_id = existing_dag_id
         else:
+            active_cache = brain.get_company_cache(active_tid, now=current) if active_tid else None
+            operator_name = (
+                ((active_cache or {}).get("snapshot") or {}).get("operator_name")
+                or _resolve_operator_name(cfg)
+            )
+            companies_scope = " and ".join(sync_result.get("cached_companies") or []) or "your active businesses"
             prompt = (
-                "You are AMOS, Rick's always-on personal chief-of-staff running the scheduled Morning Triage. "
+                f"You are AMOS, {operator_name}'s always-on personal chief-of-staff running the scheduled Morning Triage. "
                 "Do NOT modify files or perform external writes. Read the freshly synced cross-company brief below "
                 "and produce a concise, high-signal executive morning memo with:\n"
-                "1. Top 3 decisions Rick should make today (ranked by revenue/risk impact across Nuvola and AMOS Labs).\n"
+                f"1. Top 3 decisions {operator_name} should make today (ranked by revenue/risk impact across {companies_scope}).\n"
                 "2. Up to 2 concrete read-only prep tasks you can draft next once approved.\n"
                 "3. One-line health check on local repos and open alerts.\n\n"
                 f"{brief_text[:2800]}"
@@ -513,7 +582,7 @@ def run_morning_triage(brain=None, *, supervisor=None, dags=None, config=None,
                     prompt,
                     title=dag_title,
                     agent="orchestrator",
-                    tenant_id=brain.active_company(),
+                    tenant_id=active_tid,
                     energy_budget=30,
                     wall_clock_budget_s=600.0,
                     auto_tick=auto_tick,
@@ -531,7 +600,7 @@ def run_morning_triage(brain=None, *, supervisor=None, dags=None, config=None,
                         "task": prompt,
                         "energy_cost": 10,
                     }],
-                    tenant_id=brain.active_company(),
+                    tenant_id=active_tid,
                     energy_budget=30,
                     wall_clock_budget_s=600.0,
                 )

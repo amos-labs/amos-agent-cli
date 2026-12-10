@@ -16,6 +16,10 @@ import worker_gems
 SYSTEM_PATH = ("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin" if sys.platform == "darwin"
                else "/usr/local/bin:/usr/bin:/bin")
 
+DATABASE_ERROR = r"ActiveRecord::(DatabaseConnectionError|ConnectionNotEstablished|NoDatabaseError)|PG::ConnectionBad"
+# Only instrument a simple RSpec invocation piped into a display-only tail.
+RSPEC_TAIL = re.compile(r"(\s*bundle\s+exec\s+rspec(?:\s+[\w./=:-]+)*\s+2>&1\s*)\|(\s*tail\s+(?:-n\s+\d+|-\d+)\s*)")
+
 
 def check_command(command, repo, scratch, *, platform=None, git_objects=None, gems=None, install_gems=False, runtime=None, rails=False, postgres=None):
     platform = platform or sys.platform
@@ -135,17 +139,21 @@ def check_command(command, repo, scratch, *, platform=None, git_objects=None, ge
 
 def run_check(command, repo, process, *, worker=False, test_database=False, gems=None):
     with tempfile.TemporaryDirectory(prefix="amos-coding-check-") as scratch:
+        rails = worker and sys.platform.startswith("linux") and worker_env.rails_postgres(repo)
+        if rails and not test_database and (pipeline := RSPEC_TAIL.fullmatch(command)):
+            # Retain the first actual database exception even when tail drops it.
+            diagnostic = 'awk ' + shlex.quote('{print} !seen && /' + DATABASE_ERROR
+                                               + '/ {print > "/dev/stderr"; seen=1}')
+            command = pipeline[1] + '| ' + diagnostic + ' |' + pipeline[2]
         if worker:
             # Interpret the original approved expression inside the read-only sandbox.
             command = shlex.join(["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", command])
         runtime = worker_env.ruby_runtime(repo) if worker else None
-        rails = worker and sys.platform.startswith("linux") and worker_env.rails_postgres(repo)
         postgres = worker_env.postgres_prefix() if rails and test_database else None
         argv, environment = check_command(command, repo, scratch, runtime=runtime, rails=rails, postgres=postgres,
                                           gems=gems or (worker_gems.active(repo,runtime=runtime) if worker else None))
         result = process(argv, repo, timeout=300, env=environment)
-        if (rails and not postgres and result[0] and re.search(
-                r"(ActiveRecord::(?:DatabaseConnectionError|ConnectionNotEstablished|NoDatabaseError)|PG::ConnectionBad)", result[1])):
+        if rails and not postgres and result[0] and re.search(DATABASE_ERROR, result[1]):
             raise worker_env.EnvironmentBlocked("database_permission", "The Rails checks need an isolated test database.",
                                                 authority="isolated_postgres")
         if postgres and not (Path(scratch) / "setup/ready").exists():

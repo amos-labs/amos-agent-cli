@@ -24,6 +24,10 @@ class EnvironmentBlocked(ValueError):
         }
 
 
+class VerifyBlockedCheck(Exception):
+    """Finish the coding stage and issue a decision bound to the verified patch."""
+
+
 def ruby_runtime(repo):
     if not sys.platform.startswith("linux"):
         return None

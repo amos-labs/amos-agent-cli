@@ -3,7 +3,6 @@ import os
 import re
 import sys
 from shutil import get_terminal_size
-from coding_verification import LEVELS as VERIFICATION_LEVELS
 from services import EFFORT_LEVELS
 
 try:
@@ -17,14 +16,13 @@ except ImportError:
 
 MODEL_COMMANDS = {"/model", "/planner"}
 PICKER_COMMANDS = MODEL_COMMANDS | {"/agent", "/jobs", "/switch", "/restore"}
-THINKING_CHOICES = {"/thinking": EFFORT_LEVELS, "/thinking-preview": ("on", "off"),
-                    "/verification": VERIFICATION_LEVELS}
 
 COLORS = {
     "agent": "1;36",
     "user": "1;33",
     "model": "35",
     "tool": "36",
+    "info": "36",
     "thinking": "2",
     "delegate": "1;35",
     "success": "32",
@@ -185,6 +183,9 @@ def model_choices(profiles):
 def prompt_reader(help_text, models=lambda: (), agents=lambda: (), jobs=lambda: (), conversations=lambda archived=False: ()):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         return lambda message, model, directory: input(message)
+    from coding_verification import LEVELS
+    thinking_choices = {"/thinking": EFFORT_LEVELS, "/thinking-preview": ("on", "off"),
+                        "/verification": LEVELS}
     try:
         from prompt_toolkit import PromptSession
         from terminal_dock import BottomOutput, DockedReader, WordWrap
@@ -210,8 +211,8 @@ def prompt_reader(help_text, models=lambda: (), agents=lambda: (), jobs=lambda: 
             if document.text_after_cursor:
                 return
             command, separator, query = prefix.partition(" ")
-            if separator and command in THINKING_CHOICES:
-                for value in THINKING_CHOICES[command]:
+            if separator and command in thinking_choices:
+                for value in thinking_choices[command]:
                     if value.startswith(query.casefold()):
                         yield Completion(value, start_position=-len(query))
                 return
@@ -270,7 +271,7 @@ def prompt_reader(help_text, models=lambda: (), agents=lambda: (), jobs=lambda: 
         buffer.start_completion(select_first=False)
 
     @keys.add(" ", filter=Condition(lambda: get_app().current_buffer.text in PICKER_COMMANDS
-                                   or get_app().current_buffer.text in THINKING_CHOICES))
+                                   or get_app().current_buffer.text in thinking_choices))
     def open_picker_on_space(event):
         open_picker(event.current_buffer)
 
@@ -283,7 +284,7 @@ def prompt_reader(help_text, models=lambda: (), agents=lambda: (), jobs=lambda: 
             # Highlighting a row previews its replacement in the buffer.
             # The original text identifies which menu the row came from.
             command, separator, _ = state.original_document.text.partition(" ")
-            choosing_option = bool(separator) and (command in PICKER_COMMANDS or command in THINKING_CHOICES)
+            choosing_option = bool(separator) and (command in PICKER_COMMANDS or command in thinking_choices)
             buffer.apply_completion(completion)
             if choosing_option:
                 buffer.validate_and_handle()

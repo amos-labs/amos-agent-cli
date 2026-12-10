@@ -99,6 +99,51 @@ class RunReplayTest(unittest.TestCase):
             self.assertEqual(session.history[-1]["turn_id"], selected)
             self.assertIn("Make the report a single paragraph.", session.history[-2]["content"])
 
+    def test_resuming_a_pause_carries_go_into_the_saved_task_and_normal_tools(self):
+        latest = "ok...go"
+        handoff = "Check the saved verification job."
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Just testing this model, all for now.")
+            selected = session.pending["turn_id"]
+            step = {"outcome": "Verify the patch", "check": "Observe the worker result"}
+            session.pending.update(task_plan={"steps": [step]}, step_watch={"step": step, "batches": 9},
+                                   evidence=["The worker has a saved patch."])
+            session.start(self.root, latest, conversation=True)
+            with self.assertRaises(harness.conversation_focus.ResumeThread):
+                harness.conversation_focus.activate(session, session.history, session.waiting_turns[0], "resume", handoff)
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            self.assertEqual(session.pending["turn_id"], selected)
+            self.assertEqual(session.pending["task"].split("\n\nUser update\n")[-1], latest)
+            self.assertEqual(session.pending["evidence"], ["The worker has a saved patch."])
+            self.assertEqual(session.pending["step_watch"]["batches"], 0)
+        schemas = []
+        output, _, prompts = self.run_session("/continue", KeyboardInterrupt(),
+            extra_args=("--agent", "orchestrator", "--verification", "off"), schemas=schemas)
+        self.assertIn("Continuing with saved tool evidence: " + latest, output)
+        self.assertIn("start_job", schemas[0])
+        current = next(m["content"] for m in reversed(prompts[0]) if m["content"].startswith("Working directory:"))
+        self.assertIn("User update\n" + latest, current)
+        self.assertIn(handoff, current)
+
+    def test_verifying_ticket_fix_does_not_silently_resume_local_setup(self):
+        with harness.Session.open("default") as session:
+            session.mode = "orchestrator"
+            session.start(self.root, "Start Nuvola Rails and Postgres locally")
+            older = session.pending["turn_id"]
+            session.history.extend([
+                {"role": "user", "content": "The PID change should be live now."},
+                {"role": "assistant", "content": "Shall we verify the production ticket workflow?", "turn_id": "tickets"},
+            ])
+            session.save()
+        output, activity, _ = self.run_session("yes...elts verify it works",
+            tool("select_thread", {"turn_id": older, "action": "resume", "update": "Checking Postgres."}),
+            tool("select_thread", {"turn_id": older, "action": "resume", "update": "Checking Postgres."}),
+            extra_args=("--agent", "orchestrator", "--verification", "off"))
+        self.assertIn("Did you mean to return to the saved task", output)
+        self.assertNotIn("Checking Postgres.", activity)
+
     def test_invalid_thread_cannot_change_a_job_or_workspace(self):
         with harness.Session.open("default") as session:
             session.mode = "orchestrator"
@@ -163,10 +208,51 @@ class RunReplayTest(unittest.TestCase):
             "  }\n"
             "}\n"
         )
-        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": temporary}))
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": temporary, "XDG_CONFIG_HOME": temporary}))
+        self.profiles_path = self.root / ".fixture-providers.json"
+        self.profiles_path.write_text(json.dumps({
+            "agents": {"orchestrator": {"skills": ["quote-pdf"]}},
+            "base_model": {"provider": "amos-local"},
+            "tool_packs": {"mode": "auto"},
+            "profiles": {
+                "amos-local": {
+                    "url": "https://amos.example.ts.net/v1",
+                    "self_hosted": True,
+                    "model": "qwen3.8-27b-128k",
+                    "models": [
+                        {
+                            "id": "qwen3.8-27b-128k",
+                            "supports_thinking_toggle": True,
+                            "max_slots": 1,
+                            "thinking_budgets": {"low": 1024, "medium": 4096, "high": 12288},
+                            "history_chars": 260000,
+                            "long_reply_tokens": 16384,
+                            "thinking_timeout_seconds": 300,
+                        },
+                        {"id": "inkling-2-mini", "vision": True},
+                    ],
+                    "vision": True,
+                    "history_chars": 65000,
+                    "options": {"max_tokens": 4096},
+                    "key_env": "AMOS_LOCAL_AI_API_KEY",
+                },
+                "local": {
+                    "url": "http://127.0.0.1:8080/v1",
+                    "self_hosted": True,
+                    "model": "qwen3.8-35b-a3b-distill",
+                    "options": {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 384},
+                    "history_chars": 15000,
+                    "local_thinking": True,
+                    "default_effort": "medium",
+                    "thinking_budgets": {"low": 384, "medium": 4096, "high": 12288},
+                },
+            },
+            "mcp": {},
+        }))
 
     def run_session(self, commands, *replies, repo=None, profiles=None, schemas=None, extra_args=(), timeout_retries=0):
         calls = []
+        profile_args = () if "--profiles" in extra_args else ("--profiles", str(self.profiles_path))
 
         def chat(profile, model, messages, tools, display):
             if profiles is not None:
@@ -175,13 +261,13 @@ class RunReplayTest(unittest.TestCase):
                 schemas.append({t["function"]["name"]: deepcopy(t["function"]["parameters"]) for t in tools or []})
             calls.append(deepcopy(messages))
             reply = replies[len(calls) - 1]
-            if isinstance(reply, Exception):
+            if isinstance(reply, (Exception, KeyboardInterrupt)):
                 raise reply
             return reply
 
         with (
             patch.object(sys, "argv", ["harness.py", "--agent", "coding", "--repo",
-                                      str(repo or self.root), "--no-keep-awake", *extra_args]),
+                                      str(repo or self.root), "--no-keep-awake", *profile_args, *extra_args]),
             patch.object(sys, "stdin", io.StringIO(commands + "\n")),
             # Existing one-shot timeout fixtures exercise the saved-checkpoint path.
             patch.object(harness, "MODEL_TIMEOUT_RETRIES", timeout_retries),
@@ -261,6 +347,7 @@ class RunReplayTest(unittest.TestCase):
         self.assertEqual(len(calls[2]), 2)
         self.assertIn("count = 1", calls[2][1]["content"])
         self.assertIn("Example exited 1", calls[3][-1]["content"])
+        self.assertIn(f"Checkout {self.root}", calls[3][-1]["content"])
 
     def test_default_medium_selects_boundary_and_honors_disabled_bash(self):
         with patch.object(harness.coding_verification, "probe") as probe:
@@ -291,6 +378,130 @@ class RunReplayTest(unittest.TestCase):
         self.assertEqual((self.root / "count.py").read_text(), "count = 2\n")
         with harness.Session.open("default") as session:
             self.assertNotIn("failed_verification_probe", session.pending)
+
+    def test_workspace_diff_uses_the_same_nested_checkout_as_verification(self):
+        import subprocess
+        site = self.root / "projects" / "site"
+        site.mkdir(parents=True)
+        git = ["git", "-C", str(site)]
+        subprocess.run([*git, "init", "-q"], check=True)
+        tracked = site / "source.txt"
+        tracked.write_text("original\n")
+        subprocess.run([*git, "add", "--", "source.txt"], check=True)
+        subprocess.run([*git, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "baseline"], check=True)
+        ws = harness.Workspace(self.root, [], None, None)
+        self.assertEqual(ws.diff(str(tracked)), "No diff.")
+        tracked.write_text("updated\n")
+        self.assertIn("+updated", ws.diff(str(tracked)))
+        self.assertIn("-original", ws.diff("projects/site/source.txt"))
+        (site / "new.txt").write_text("untracked\n")
+        self.assertIn("+untracked", ws.diff("projects/site/new.txt"))
+        tracked.unlink()
+        self.assertIn("-original", ws.diff(str(tracked)))
+
+    def test_nested_checkout_probe_has_project_relative_paths(self):
+        project = self.root / "projects" / "site"
+        project.mkdir(parents=True)
+        (project / ".git").mkdir()
+        (self.root / "unrelated.txt").write_text("outside the project")
+        with patch.object(harness.coding_verification, "probe", return_value=(True, "Example exited 0.")) as probe:
+            _, _, prompts = self.run_session(
+                "/verification high\nFix the fallback.",
+                tool("apply_edit", {"path": "projects/site/source.txt", "old": "", "new": "updated"}),
+                {"content": "Updated the source."},
+                {"content": json.dumps({"example": "Check the source.", "python": "assert True"})},
+                {"content": "Verified the source."}, extra_args=("--bash",),
+            )
+        self.assertEqual(probe.call_args.args[1], project)
+        plan, _ = json.JSONDecoder().raw_decode(prompts[2][1]["content"])
+        self.assertEqual(plan["checkout"], str(project))
+        self.assertEqual(list(plan["edits"]), ["source.txt"])
+
+    def test_resume_replans_legacy_probe_from_parent_workspace(self):
+        project = self.root / "site"
+        project.mkdir()
+        (project / ".git").write_text("gitdir: /unused-worktree-metadata")
+        path = project / "source.txt"
+        path.write_text("updated")
+        with harness.Session.open("default") as session:
+            session.start(self.root, "Verify the site source")
+            session.pending.update(verification_edits={str(path): [{"new": "updated"}]},
+                                   failed_verification_probe={"example": "Search workspace", "script": "assert False"})
+            session.save()
+        with patch.object(harness.coding_verification, "probe", return_value=(True, "Example exited 0.")) as probe:
+            self.run_session("/continue",
+                {"content": json.dumps({"example": "Read the site source.", "python": "assert True"})},
+                {"content": "The scoped check passed."}, extra_args=("--bash",))
+        self.assertEqual(probe.call_args.args[:2], ("assert True", project))
+        self.assertEqual(probe.call_count, 1)
+
+    def test_multiple_nested_checkouts_never_probe_their_common_parent(self):
+        edits = []
+        for project in ("api", "site"):
+            path = self.root / project
+            path.mkdir()
+            (path / ".git").mkdir()
+            edits.append(tool("apply_edit", {"path": project + "/file.txt", "old": "", "new": "updated"}, project))
+        with patch.object(harness.coding_verification, "probe") as probe:
+            self.run_session("/verification high\nUpdate both files.",
+                {"tool_calls": [edit["tool_calls"][0] for edit in edits]},
+                {"content": "Updated both files."},
+                {"content": json.dumps({"example": "Check both edits.", "python": "assert True"})},
+                {"content": "The files need separate verification."}, extra_args=("--bash",))
+        probe.assert_not_called()
+
+    def test_verifier_repairs_invalid_python_without_sending_it_to_the_coder(self):
+        invalid = {"content": json.dumps({"example": "Read the edited source.", "python": "assert ("})}
+        valid = {"content": json.dumps({"example": "Read the edited source.", "python": "assert True"})}
+        with patch.object(harness.coding_verification, "probe", return_value=(True, "Example exited 0.")) as probe:
+            output, _, calls = self.run_session(
+                "/verification high\nFix the fallback.",
+                tool("apply_edit", {"path": "value.py", "old": "", "new": "amount = 1"}),
+                {"content": "Updated fallback."}, invalid, valid, {"content": "The check passed."},
+                extra_args=("--bash",),
+            )
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(probe.call_args.args[0], "assert True")
+        self.assertIn("did not compile", calls[3][-1]["content"])
+        self.assertIn("Example exited 0", output)
+
+    def test_repeat_invalid_program_pauses_the_checker_and_retries_on_resume(self):
+        invalid = {"content": json.dumps({"example": "Read the source.", "python": "assert for"})}
+        valid = {"content": json.dumps({"example": "Read the source.", "python": "assert True"})}
+        with patch.object(harness.coding_verification, "probe", return_value=(True, "Example exited 0.")) as probe:
+            self.run_session("/verification high\nFix the fallback.",
+                tool("apply_edit", {"path": "value.py", "old": "", "new": "amount = 1"}),
+                {"content": "Updated fallback."}, invalid, invalid, {"content": "Verification unavailable."},
+                extra_args=("--bash",))
+            probe.assert_not_called()
+            with harness.Session.open("default") as session:
+                self.assertIn("Python line", session.pending["verifier_error"])
+                self.assertNotIn("failed_verification_probe", session.pending)
+            self.run_session("/continue", valid, {"content": "Verified."}, extra_args=("--bash",))
+        self.assertEqual(probe.call_count, 1)
+        with harness.Session.open("default") as session:
+            self.assertIsNone(session.pending)
+
+    def test_resume_replaces_invalid_saved_program_in_the_correct_checkout(self):
+        target = self.root / "site"
+        target.mkdir()
+        (target / ".git").mkdir()
+        path = target / "source.txt"
+        path.write_text("updated")
+        with harness.Session.open("default") as session:
+            session.start(self.root, "Verify the site source")
+            session.pending.update(verification_edits={str(path): [{"new": "updated"}]},
+                                   failed_verification_probe={"example": "Check the source.", "script": "assert (",
+                                                              "checkout": str(target)})
+            session.save()
+        valid = {"content": json.dumps({"example": "Read the source.", "python": "assert True"})}
+        with patch.object(harness.coding_verification, "probe", return_value=(True, "Example exited 0.")) as probe:
+            self.run_session("/continue", valid, {"content": "Verified."}, extra_args=("--bash",))
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(probe.call_args.args[:2], ("assert True", target))
+        with harness.Session.open("default") as session:
+            self.assertIsNone(session.pending)
 
     def test_verification_sees_bash_edits_in_a_git_checkout(self):
         import subprocess
@@ -359,6 +570,29 @@ class RunReplayTest(unittest.TestCase):
         self.assertIn("(2/5)", errors)
         self.assertNotIn("Work summary", errors)
         self.assertEqual([args.args[0] for args in wait.call_args_list], [1, 2])
+
+    def test_oversized_bash_command_is_rejected_before_checkpointing_execution(self):
+        invalid = "touch unexpected-file #" + "x" * harness.BASH_COMMAND_LIMIT
+        _, activity, _ = self.run_session(
+            "Check the example.", tool("bash", {"command": invalid}), TimeoutError(),
+            extra_args=("--bash", "--verification", "off"))
+        self.assertIn("Split it into shorter commands", activity)
+        self.assertFalse((self.root / "unexpected-file").exists())
+        with harness.Session.open("default") as session:
+            self.assertIsNone(session.pending["inflight"])
+
+    def test_context_rejection_retries_with_recent_tools_without_reexecuting(self):
+        first = tool("bash", {"command": "echo first >> calls; echo evidence"})
+        second = tool("bash", {"command": "echo second >> calls; echo newer"}, "second")
+        _, activity, requests = self.run_session(
+            "Inspect the example.", first, second,
+            services.HTTPStatusError("fixture", 400, reason="context length exceeded"),
+            {"content": "Finished."}, extra_args=("--bash", "--verification", "off"))
+        self.assertIn("Retrying with a shorter tool history", activity)
+        self.assertEqual((self.root / "calls").read_text(), "first\nsecond\n")
+        self.assertLess(len(json.dumps(requests[-1])), len(json.dumps(requests[-2])))
+        self.assertIn("newer", str(requests[-1]))
+        self.assertIn("note-", str(requests[-1]))
 
     def test_stop_during_timeout_backoff_keeps_the_tool_receipt(self):
         read = {"path": "src/agentLoop.js", "start_line": 1, "line_count": 5}

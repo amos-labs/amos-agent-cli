@@ -7,10 +7,22 @@ import unittest
 
 from progress_watch import field_observation
 from session import Session
-from task_notebook import open_notebook, with_saved_evidence
+from task_notebook import fit_model_history, open_notebook, with_saved_evidence
 
 
 class NotebookTest(unittest.TestCase):
+    def test_large_latest_result_keeps_recoverable_evidence_and_call_id(self):
+        call = {"role": "assistant", "tool_calls": [{"id": "one"}]}
+        result = {"role": "tool", "tool_call_id": "one", "content": "x" * 5000}
+        prompt = [{"role": "user", "content": "Keep the original request"}, call, result]
+        self.assertIs(fit_model_history(prompt, [], 1700, {id(result): 9}), prompt)
+        fitted = fit_model_history(prompt, [], 1700, {id(result): 9}, clip_latest=True)
+        self.assertEqual(fitted[:2], prompt[:2])
+        self.assertEqual(fitted[-1]["tool_call_id"], "one")
+        self.assertIn("note-9", fitted[-1]["content"])
+        self.assertLessEqual(len(json.dumps([fitted, []])), 1700)
+        self.assertEqual(len(result["content"]), 5000)
+
     def test_shared_prompt_budget_recalls_source_bodies_without_changing_history(self):
         task = {"role": "user", "content": "Investigate the mismatch."}
         prompt = [{"role": "system", "content": "Investigate."}, task]

@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -44,6 +45,10 @@ def cockpit_status_path():
     return root / "amos" / "cockpit_status.json"
 
 
+_SAFE_SESSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_AGENT = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
 def cockpit_snapshot(records, scope, *, now, synced, failed, max_age):
     active = blocked = pending = 0
     items = []
@@ -61,8 +66,15 @@ def cockpit_snapshot(records, scope, *, now, synced, failed, max_age):
             blocked += 1
         else:
             continue
-        items.append({"job_id": str(job.get("id", ""))[:12], "stage": state,
-                      "label": str(job.get("title") or job.get("task") or "Worker")[:100]})
+        owner = str(job.get("owner") or "")
+        agent = str(job.get("agent") or "")
+        items.append({
+            "job_id": str(job.get("id", ""))[:12],
+            "stage": state,
+            "label": str(job.get("title") or job.get("task") or "Worker")[:100],
+            "session": owner if _SAFE_SESSION.fullmatch(owner) else "",
+            "agent": agent if _SAFE_AGENT.fullmatch(agent) else "",
+        })
     items.sort(key=lambda i: (i["stage"] != "awaiting_decision", i["job_id"]))
     return {"schema_version": 1, "updated_at": now, "daemon_pid": os.getpid(),
             "active_scope": scope.get("kind", "company") if scope else "local",
@@ -80,12 +92,17 @@ def routines_path():
     return company_brain.state_directory() / "amosd_routines.json"
 
 
+def organism_traces_cursor_path():
+    return company_brain.state_directory() / "organism_traces_cursor.json"
+
+
 DEFAULT_WATCHDOG_MAX_AGE_SECONDS = 24 * 3600
 
 DEFAULT_ROUTINES = [
     {"name": "morning_triage", "handler": "morning_triage", "at_time": "07:30", "dispatch_synthesis": True, "enabled": True},
     {"name": "executive_brief", "handler": "executive_brief", "interval_seconds": 14400, "enabled": True},
     {"name": "sync_offline_reviews", "handler": "sync_offline_reviews", "interval_seconds": 300, "enabled": True},
+    {"name": "sync_organism_traces", "handler": "sync_organism_traces", "interval_seconds": 300, "enabled": True},
 ]
 
 
@@ -127,7 +144,12 @@ def load_routines():
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            return data
+            existing = {item.get("name") for item in data if isinstance(item, dict)}
+            merged = list(data)
+            for default_item in DEFAULT_ROUTINES:
+                if default_item["name"] not in existing:
+                    merged.append(dict(default_item))
+            return merged
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         pass
     return [dict(item) for item in DEFAULT_ROUTINES]
@@ -198,11 +220,11 @@ def default_job_dispatcher(dag, node):
     if node_provider:
         provider = node_provider
         profile = config.get("profiles", {}).get(provider) or {}
-        model = node_model or model_router.resolved_model_id(profile) or "qwen3.8-27b-128k"
+        model = node_model or model_router.resolved_model_id(profile) or "qwen4-35b-a3b-q6-128k"
     else:
         provider, model = model_router.select_primary(config, None, agent)
         profile = config.get("profiles", {}).get(provider) or {}
-        model = node_model or model or model_router.resolved_model_id(profile) or "qwen3.8-27b-128k"
+        model = node_model or model or model_router.resolved_model_id(profile) or "qwen4-35b-a3b-q6-128k"
     orch_provider, orch_model = model_router.select_primary(config, None, "orchestrator")
     orch_profile = config.get("profiles", {}).get(orch_provider) or {}
     orch_model = orch_model or model_router.resolved_model_id(orch_profile) or model
@@ -243,6 +265,7 @@ def default_job_dispatcher(dag, node):
         model=model,
         profiles=str(config_path),
         orchestrator=[orch_provider, orch_model],
+        **({"effort": node["effort"]} if node.get("effort") else {}),
         base=None,
         github=None,
         web=False,
@@ -309,6 +332,133 @@ class Supervisor:
             now=now,
         )
 
+    def sync_organism_traces(self, *, config=None, trace_path=None, cursor_path=None, platform_origin=None):
+        """POST unsynced verified organism_traces.jsonl entries with training_payload to /api/v1/apps/episodes."""
+        import coding_sync
+        import oauth
+        import services
+
+        t_path = Path(trace_path) if trace_path is not None else company_brain.organism_trace_path()
+        if not t_path.is_file():
+            return {"synced": 0, "cursor": 0}
+        c_path = Path(cursor_path) if cursor_path is not None else organism_traces_cursor_path()
+        cursor = 0
+        if c_path.is_file():
+            try:
+                saved = json.loads(c_path.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    cursor = max(0, int(saved.get("line_index", 0) or 0))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                cursor = 0
+
+        lines = t_path.read_text(encoding="utf-8").splitlines()
+        if cursor > len(lines):
+            cursor = 0
+        if cursor == len(lines):
+            return {"synced": 0, "cursor": cursor}
+
+        cfg = config if config is not None else model_router.load_providers_config(HERE / "providers.json")
+        amos_profile = ((cfg or {}).get("mcp") or {}).get("amos") or {}
+        raw_origin = (
+            (platform_origin or "").strip()
+            or os.environ.get("AMOS_BASE_URL", "").strip()
+            or str(amos_profile.get("issuer") or "").strip()
+            or coding_sync.default_platform()
+        ).rstrip("/")
+        try:
+            base = coding_sync.origin(raw_origin)
+        except ValueError:
+            return {"synced": 0, "cursor": cursor, "deferred": True, "error": "invalid_platform_origin"}
+
+        token = None
+        synced = 0
+        new_cursor = cursor
+        deferred_error = ""
+
+        for idx in range(cursor, len(lines)):
+            raw_line = lines[idx].strip()
+            if not raw_line:
+                new_cursor = idx + 1
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except json.JSONDecodeError:
+                new_cursor = idx + 1
+                continue
+            if not isinstance(entry, dict) or entry.get("verifier_outcome") != "passed":
+                new_cursor = idx + 1
+                continue
+            checks = entry.get("checks")
+            if not isinstance(checks, list) or not checks or not all(
+                isinstance(c, dict) and c.get("status") in {"completed", "passed"} for c in checks
+            ):
+                new_cursor = idx + 1
+                continue
+            payload = entry.get("training_payload")
+            if (
+                not isinstance(payload, dict)
+                or payload.get("holdout") is True
+                or not isinstance(payload.get("user"), str)
+                or not payload["user"].strip()
+                or not isinstance(payload.get("assistant"), str)
+                or not payload["assistant"].strip()
+            ):
+                new_cursor = idx + 1
+                continue
+
+            if token is None:
+                try:
+                    profile_for_token = {
+                        "issuer": amos_profile.get("issuer") or base,
+                        "url": amos_profile.get("url") or (base + "/mcp"),
+                        "authorization_origin": amos_profile.get("authorization_origin") or coding_sync.APP_PLATFORM,
+                        "token_env": amos_profile.get("token_env") or "AMOS_ACCESS_TOKEN",
+                    }
+                    token = oauth.load_token("amos", profile_for_token)
+                except Exception as exc:
+                    deferred_error = str(exc)
+                    break
+
+            episode_id = str(entry.get("episode_id") or f"trace-{idx}")
+            task_family = str(payload.get("task_family") or f"amosd-{entry.get('role') or 'ops'}")
+            body = {
+                "app_slug": "amosd-cli",
+                "episode_key": episode_id,
+                "task_family": task_family,
+                "objective": payload["user"],
+                "final_output": {"assistant": payload["assistant"]},
+                "verified_outcome": "pass",
+            }
+            try:
+                services.request(
+                    base + "/api/v1/apps/episodes",
+                    body,
+                    {"Authorization": f"Bearer {token}"},
+                    timeout=10,
+                    retries=0,
+                )
+                synced += 1
+                new_cursor = idx + 1
+            except services.HTTPStatusError as exc:
+                if exc.status == 409:
+                    # Idempotent duplicate episode_key already ingested on platform.
+                    new_cursor = idx + 1
+                    continue
+                deferred_error = str(exc)
+                break
+            except Exception as exc:
+                deferred_error = str(exc)
+                break
+
+        if new_cursor != cursor:
+            c_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            model_router.write_private_json(c_path, {"line_index": new_cursor, "updated_at": time()}, newline=True)
+        result = {"synced": synced, "cursor": new_cursor}
+        if deferred_error:
+            result["deferred"] = True
+            result["error"] = deferred_error
+        return result
+
     def _run_due_routines(self, current):
         routines = load_routines()
         executed = []
@@ -341,6 +491,11 @@ class Supervisor:
                 try:
                     from coding_sync import maybe_start_sync
                     maybe_start_sync()
+                except Exception:
+                    pass
+            elif handler == "sync_organism_traces":
+                try:
+                    self.sync_organism_traces()
                 except Exception:
                     pass
             routine["last_run"] = current
@@ -640,6 +795,10 @@ def start_control_server(supervisor, *, port=0, token=None):
             if length < 0:
                 raise ValueError("Invalid Content-Length header.")
             if length > MAX_REQUEST_BODY_BYTES:
+                if length <= MAX_REQUEST_BODY_BYTES * 4:
+                    self.rfile.read(length)
+                else:
+                    self.close_connection = True
                 raise OverflowError(f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes.")
             if length == 0:
                 return {}

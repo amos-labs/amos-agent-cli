@@ -1,0 +1,88 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amos-agent-cli"
+version = "0.2.0"
+description = "AMOS Agent CLI & Always-On Multi-Agent DAG Supervisor (amosd)"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+  { name = "AMOS Labs" }
+]
+dependencies = [
+  "prompt_toolkit==3.0.53",
+  "PyYAML==6.0.3",
+  "keyring==25.6.0; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+browser = [
+  "playwright==1.65.2; sys_platform == 'linux'",
+]
+
+[project.scripts]
+amos-coding-agent = "harness:cli_main"
+amosd = "amosd:main"
+
+[tool.setuptools]
+include-package-data = true
+py-modules = [
+  "amosd",
+  "browser_page",
+  "coach",
+  "coding_checks",
+  "coding_cli",
+  "coding_delivery",
+  "coding_sync",
+  "coding_verification",
+  "company_brain",
+  "computer_use",
+  "continuity_sync",
+  "conversation_events",
+  "conversation_focus",
+  "conversation_history",
+  "conversation_index",
+  "dag_runner",
+  "diagnostics",
+  "discovery",
+  "edit_steps",
+  "escalation",
+  "harness",
+  "job_handoff",
+  "jobs",
+  "mail_bridge",
+  "mission_preview",
+  "model_router",
+  "morning_triage",
+  "oauth",
+  "omarchy_usage",
+  "pause_handoff",
+  "persistent_terminal",
+  "private_desktop",
+  "progress_watch",
+  "project_map",
+  "services",
+  "session",
+  "skill_catalog",
+  "source_audit",
+  "state_paths",
+  "steering_check",
+  "task_notebook",
+  "task_plan",
+  "teams",
+  "terminal",
+  "terminal_dock",
+  "tool_activity",
+  "tool_packs",
+  "turn_input",
+  "worker_env",
+  "worker_gems",
+  "worker_questions",
+  "worker_recovery",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["omarchy*", "skills*", "evals*"]

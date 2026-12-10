@@ -154,7 +154,10 @@ class CodingSyncTests(unittest.TestCase):
         self.assertTrue((directory / sync.RECEIPT).is_file())
 
     def test_bearer_destinations_are_limited_to_platform_or_dev_loopback(self):
+        self.assertEqual(sync.origin("https://app.amoslabs.com"), "https://app.amoslabs.com")
+        self.assertEqual(sync.origin("https://platform.custom.amoslabs.com"), "https://platform.custom.amoslabs.com")
         for unsafe in ("https://unrelated.example", "http://platform.custom.amoslabs.com",
+                       "http://app.amoslabs.com",
                        "http://localhost:8080@unrelated.example", "http://localhost:8080/redirect"):
             with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
                 sync.origin(unsafe)

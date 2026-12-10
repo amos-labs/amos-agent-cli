@@ -14,6 +14,12 @@ import webbrowser
 
 from services import request
 
+AMOS_PLATFORM_ORIGINS = frozenset({
+    "https://app.amoslabs.com",
+    "https://platform.custom.amoslabs.com",
+})
+AMOS_PLATFORM_NETLOCS = frozenset({urlsplit(item).netloc for item in AMOS_PLATFORM_ORIGINS})
+
 
 def oauth_request(stage, url, *args):
     try:
@@ -58,6 +64,8 @@ def load_token(name, profile):
             "client_id": stored["client_id"],
         })
         refreshed.setdefault("refresh_token", token["refresh_token"])
+        if token.get("tenant_id"):
+            refreshed.setdefault("tenant_id", token["tenant_id"])
         store(name, refreshed, stored["client_id"])
         token = refreshed
     return token["access_token"]
@@ -66,10 +74,16 @@ def load_token(name, profile):
 def issuer_metadata(profile):
     issuer = profile["issuer"].rstrip("/")
     metadata, _ = oauth_request("discovery", issuer + "/.well-known/oauth-authorization-server")
-    if metadata.get("issuer", "").rstrip("/") != issuer or "S256" not in metadata.get("code_challenge_methods_supported", []):
+    discovered = metadata.get("issuer", "").rstrip("/")
+    issuer_matches = discovered == issuer or (
+        issuer in AMOS_PLATFORM_ORIGINS and discovered in AMOS_PLATFORM_ORIGINS
+    )
+    if not issuer_matches or "S256" not in metadata.get("code_challenge_methods_supported", []):
         raise ValueError("Unexpected OAuth issuer or missing PKCE support.")
     permitted = {urlsplit(issuer).netloc, urlsplit(profile["url"]).netloc,
                  urlsplit(profile.get("authorization_origin", issuer)).netloc}
+    if issuer in AMOS_PLATFORM_ORIGINS or discovered in AMOS_PLATFORM_ORIGINS:
+        permitted |= AMOS_PLATFORM_NETLOCS
     for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
         url = urlsplit(metadata[key])
         if url.scheme != "https" or url.netloc not in permitted:
@@ -150,6 +164,10 @@ def _issuer_base(profile):
     issuer = (profile.get("issuer") or "").rstrip("/")
     if not issuer:
         raise ValueError("MCP profile does not declare an OAuth issuer.")
+    if issuer in AMOS_PLATFORM_ORIGINS:
+        env_base = os.environ.get("AMOS_BASE_URL", "").strip().rstrip("/")
+        if env_base:
+            return env_base
     return issuer
 
 
@@ -185,6 +203,7 @@ def switch_tenant(name, profile, tenant_id):
         client_id = stored.get("client_id", "")
         if not switched.get("refresh_token") and stored.get("token", {}).get("refresh_token"):
             switched["refresh_token"] = stored["token"]["refresh_token"]
+    switched.setdefault("tenant_id", tenant_id)
     store(name, switched, client_id)
     return switched
 
