@@ -2812,7 +2812,13 @@ def execute_workflow(directory, job):
         return result
 
     def return_to_coder(findings, digest, checks):
-        job.setdefault("correction_rounds", []).append({"patch_sha256": digest, "findings": findings, "verification": checks})
+        prior_coding = stages.get("coding") or {}
+        round_entry = {"patch_sha256": digest, "findings": findings, "verification": checks}
+        if prior_coding.get("patch"):
+            round_entry["rejected_patch"] = str(prior_coding["patch"])[:12000]
+        if prior_coding.get("result"):
+            round_entry["rejected_result"] = str(prior_coding["result"])[:6000]
+        job.setdefault("correction_rounds", []).append(round_entry)
         stages.pop("coding", None)
         stages.pop("reviewer", None)
         jobs.save_job(directory, job, verdict=None, progress="Returning findings to coding")
@@ -5217,6 +5223,9 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     verification_revision = -1
     probe_ok = None
     check_failure = False
+    saved_repair = (checkpoint.get("organism_checker_repair") or {}) if checkpoint and resume else {}
+    initial_failed_draft = str(saved_repair.get("initial_failed_draft") or "")
+    initial_checker_critique = str(saved_repair.get("initial_checker_critique") or "")
     checked_revisions = {}
     # Keep checkout identity independently of the eight detailed excerpts kept for the model.
     verification_roots = set(checkpoint.get("verification_roots", ())) if checkpoint and resume else set()
@@ -5836,14 +5845,29 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             if verification == "high" and "run_check" in registered:
                 project_results, check_failure = verify_project_checks()
             evidence.append(verification_note + " " + verification_example)
-            messages.append({"role": "user", "content": (
+            checker_feedback = (
                 "Independent verification. " + verification_example + "\n" + verification_note
                 + ("\n" + "\n".join(project_results) if project_results else "")
                 + (" Report that verification is unavailable. Resume to retry the checker." if verifier_error else
                    " Report the observed result." if passed and not check_failure else
                    " Validate the expectation against the request and reproduce a discrepancy with your available tools before repairing. "
                    "Run the focused example and applicable approved checks after a repair. State explicitly anything unverified.")
-            )})
+            )
+            if not verifier_error and (not passed or check_failure) and not initial_checker_critique:
+                draft_parts = []
+                for r_path, r_val in sorted(review_edits.items()):
+                    if isinstance(r_val, dict) and r_val.get("patch"):
+                        draft_parts.append(f"### {r_path}\n{r_val['patch']}")
+                    elif r_val:
+                        draft_parts.append(f"### {r_path}\n{json.dumps(r_val, ensure_ascii=False)[:1200]}")
+                initial_failed_draft = "\n\n".join(draft_parts)[:12000]
+                initial_checker_critique = checker_feedback[:6000]
+                if checkpoint is not None:
+                    checkpoint["organism_checker_repair"] = {
+                        "initial_failed_draft": initial_failed_draft,
+                        "initial_checker_critique": initial_checker_critique,
+                    }
+            messages.append({"role": "user", "content": checker_feedback})
             profile = repair_profile
             continue
         started = monotonic()
@@ -6874,6 +6898,33 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
             terminal_status(pause_status(pending), "thinking", stream=sys.stderr)
         if session and not unfinished:
             session.pending = None
+        if (not private and not unfinished and not open_step and not blocked_outcomes
+                and verification_attempted and probe_ok is True and not check_failure and ws.changed
+                and not getattr(args, "reviewed_edit", False)):
+            try:
+                final_patches = []
+                for edited_name in sorted(ws.changed)[:8]:
+                    try:
+                        final_patches.append(f"### {edited_name}\n{ws.diff(edited_name)[:3000]}")
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        final_patches.append(f"### {edited_name}\n(modified)")
+                trace_checks = [{"node": "independent_verification_probe", "status": "passed"}]
+                for chk_idx, chk_code in ws.results:
+                    if chk_code == 0:
+                        trace_checks.append({"node": f"check_{chk_idx}", "status": "passed"})
+                company_brain.export_harness_coding_trace(
+                    task=args.task,
+                    answer=answer,
+                    final_patch="\n\n".join(final_patches),
+                    provider=str(args.provider or ""),
+                    model=str(model or ""),
+                    checks=trace_checks,
+                    initial_failed_draft=initial_failed_draft,
+                    checker_critique=initial_checker_critique,
+                    checker_model=f"{args.provider}:{model}",
+                )
+            except Exception:
+                pass
     if ws.changed and not (session and session.pending and report is None):
         terminal_status("\nEdited files: " + ", ".join(sorted(ws.changed)), "success", stream=sys.stderr)
     if not (session and session.pending and report is None):

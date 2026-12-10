@@ -539,6 +539,29 @@ def format_portfolio_summary(portfolio):
     return "\n".join(lines)
 
 
+_TRAINING_SECRET_PATTERNS = (
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{12,}", re.I), "[redacted:secret]"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|xox[baprs]|AKIA|ASIA|amos_)[A-Za-z0-9_-]{12,}\b"), "[redacted:secret]"),
+    (
+        re.compile(
+            r'(?:"?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret)"?\s*[:=]\s*)"?[^"\s,}]{8,}"?',
+            re.I,
+        ),
+        "[redacted:secret]",
+    ),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[redacted:email]"),
+    (re.compile(r"/home/[A-Za-z0-9._-]+"), "/workspace"),
+)
+
+
+def scrub_training_text(text):
+    """De-identify secrets, emails, and local home paths before exporting coding learning episodes."""
+    clean = str(text or "")
+    for pattern, replacement in _TRAINING_SECRET_PATTERNS:
+        clean = pattern.sub(replacement, clean)
+    return clean
+
+
 def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provider="", model="",
                           task="", energy_spent=0, verifier_outcome="unverified", checks=(),
                           artifacts=(), training_payload=None, path=None):
@@ -567,6 +590,63 @@ def export_organism_trace(*, episode_id="", tenant_id="", role="coding", provide
         handle.write(line)
         handle.flush()
     return record
+
+
+def export_harness_coding_trace(*, task, answer, final_patch="", provider="", model="",
+                                checks=(), initial_failed_draft="", checker_critique="",
+                                checker_model="", tenant_id="", episode_id="", path=None):
+    """Export a verified interactive/CLI coding turn (including frontier-checker critique -> Qwen repair pairs)."""
+    clean_task = scrub_training_text(task).strip()
+    clean_answer = scrub_training_text(answer).strip()
+    clean_patch = scrub_training_text(final_patch).strip()
+    if not clean_task or (not clean_answer and not clean_patch):
+        return None
+    normalized_checks = [c for c in (checks or ()) if isinstance(c, dict) and c.get("status") in {"passed", "completed"}]
+    if not normalized_checks:
+        return None
+    resolved_tenant = str(tenant_id or "").strip() or resolve_active_tenant_id()
+    assistant_body = clean_answer
+    if clean_patch and clean_patch[:200] not in assistant_body:
+        assistant_body = (f"{assistant_body}\n\nVerified Patch:\n{clean_patch}" if assistant_body else clean_patch)
+    patch_sha = hashlib.sha256(clean_patch.encode("utf-8")).hexdigest() if clean_patch else ""
+    clean_rejected = scrub_training_text(initial_failed_draft).strip()
+    clean_critique = scrub_training_text(checker_critique).strip()
+    has_repair = bool(clean_rejected and clean_critique and clean_rejected != assistant_body)
+    payload = {
+        "task_family": "amosd-coding-checker-repair" if has_repair else "amosd-coding-verified",
+        "system": (
+            "You are AMOS, a sovereign software engineering agent. Inspect source evidence, "
+            "handle boundary edge cases, and verify every patch with executable checks before finishing."
+        ),
+        "user": clean_task[:8000],
+        "assistant": assistant_body[:12000],
+        "target_kind": "recovery-transition" if has_repair else "verified-synthesis",
+        "deidentified": True,
+    }
+    if patch_sha:
+        payload["patch_sha256"] = patch_sha
+    if has_repair:
+        payload["rejected_attempt"] = clean_rejected[:12000]
+        payload["rejection_reason"] = clean_critique[:2000]
+        payload["checker_critique"] = clean_critique[:6000]
+        if checker_model:
+            payload["checker_model"] = str(checker_model)[:160]
+    artifacts = [f"sha256:{patch_sha}"] if patch_sha else []
+    ep_id = episode_id or f"harness-{hashlib.sha256((clean_task + '|' + (patch_sha or assistant_body[:256])).encode('utf-8')).hexdigest()[:16]}"
+    return export_organism_trace(
+        episode_id=ep_id,
+        tenant_id=resolved_tenant,
+        role="coding",
+        provider=str(provider or ""),
+        model=str(model or ""),
+        task=clean_task,
+        energy_spent=20 if has_repair else 10,
+        verifier_outcome="passed",
+        checks=normalized_checks,
+        artifacts=artifacts,
+        training_payload=payload,
+        path=path,
+    )
 
 
 def resolve_active_tenant_id(brain=None, *, state_dir=None):

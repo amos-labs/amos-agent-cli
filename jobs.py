@@ -608,16 +608,38 @@ def maybe_export_verified_coding_trace(directory, job, *, trace_path=None):
     checks = [{"node": str(r.get("command") or "check"), "status": "passed"} for r in verification]
     checks.append({"node": "reviewer", "status": "passed"})
     artifacts = [f"sha256:{job['patch_sha256']}"] if job.get("patch_sha256") else []
-    payload = {
-        "task_family": "amosd-coding-verified",
-        "user": task_text[:8000],
-        "assistant": assistant_text[:12000],
-        "target_kind": "verified-patch-review",
-        "deidentified": False,
-    }
     rounds = job.get("correction_rounds") or []
-    if rounds and isinstance(rounds[-1], dict) and rounds[-1].get("findings"):
-        payload["rejection_reason"] = str(rounds[-1]["findings"])[:2000]
+    last_round = rounds[-1] if rounds and isinstance(rounds[-1], dict) else {}
+    raw_findings = str(last_round.get("findings") or "").strip()
+    raw_rejected = "\n\n".join(
+        part for part in (
+            str(last_round.get("rejected_result") or "").strip(),
+            str(last_round.get("rejected_patch") or "").strip(),
+        ) if part
+    ).strip()
+    clean_task = company_brain.scrub_training_text(task_text)
+    clean_assistant = company_brain.scrub_training_text(assistant_text)
+    has_repair = bool(raw_findings)
+    payload = {
+        "task_family": "amosd-coding-checker-repair" if (has_repair and raw_rejected) else "amosd-coding-verified",
+        "user": clean_task[:8000],
+        "assistant": clean_assistant[:12000],
+        "target_kind": "recovery-transition" if has_repair else "verified-synthesis",
+        "deidentified": True,
+    }
+    if job.get("patch_sha256"):
+        payload["patch_sha256"] = str(job["patch_sha256"])[:200]
+    if has_repair:
+        clean_findings = company_brain.scrub_training_text(raw_findings)
+        payload["rejection_reason"] = clean_findings[:2000]
+        payload["checker_critique"] = (
+            "Correct the existing worktree using these findings:\n" + clean_findings
+        )[:6000]
+        reviewer_pair = (job.get("workflow_models") or {}).get("reviewer")
+        if reviewer_pair:
+            payload["checker_model"] = ":".join(str(x) for x in reviewer_pair if x)[:160]
+        if raw_rejected:
+            payload["rejected_attempt"] = company_brain.scrub_training_text(raw_rejected)[:12000]
     try:
         record = company_brain.export_organism_trace(
             episode_id=str(job.get("id") or ""),
