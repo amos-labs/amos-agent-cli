@@ -602,13 +602,16 @@ class DAGStore:
                 ]
                 training_payload = None
                 if final_status == "completed" and completed_summaries and (dag.get("objective") or "").strip():
-                    training_payload = {
-                        "task_family": f"amosd-dag-{(dag.get('title') or 'ops').lower().replace(' ', '-')[:48]}",
-                        "user": (dag["objective"] or "")[:8000],
-                        "assistant": "\n\n".join(completed_summaries)[:12000],
-                        "target_kind": "verified-synthesis",
-                        "deidentified": False,
-                    }
+                    clean_obj = company_brain.scrub_training_text(dag["objective"] or "").strip()
+                    clean_ans = company_brain.scrub_training_text("\n\n".join(completed_summaries)).strip()
+                    if clean_obj and clean_ans:
+                        training_payload = {
+                            "task_family": f"amosd-dag-{(dag.get('title') or 'ops').lower().replace(' ', '-')[:48]}",
+                            "user": clean_obj[:8000],
+                            "assistant": clean_ans[:12000],
+                            "target_kind": "verified-synthesis",
+                            "deidentified": True,
+                        }
                 if final_status == "completed":
                     trace_checks = [
                         {"node": n["name"], "status": n["status"]}
