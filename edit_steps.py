@@ -33,6 +33,8 @@ def install(path, before, after):
     if after is None:
         path.unlink()
         return
+    if before is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(".amos-edit-" + uuid4().hex)
     try:
         with temp.open("xb") as output:

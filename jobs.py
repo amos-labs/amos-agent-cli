@@ -499,7 +499,8 @@ def execution_slot(directory, job):
                 except BlockingIOError:
                     sleep(.2)
         gate = locks.enter_context((directory.parent / "queue.lock").open("a"))
-        if not job.get("assignment"):
+        parallel_cli = bool(job.get("coding_cli") and job.get("provider") not in (None, "", "amos-local", "local"))
+        if not job.get("assignment") and not parallel_cli:
             while True:
                 check_cancel(directory)
                 try:
@@ -516,9 +517,10 @@ def execution_slot(directory, job):
                 break
             except BlockingIOError:
                 sleep(.2)
+        max_parallel = 4 if parallel_cli else 2
         while True:
             check_cancel(directory)
-            for index in range(2):
+            for index in range(max_parallel):
                 with (directory.parent / f"worker-{index}.lock").open("a") as slot:
                     try:
                         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)

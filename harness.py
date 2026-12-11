@@ -83,7 +83,7 @@ from oauth import load_token, login
 HERE = Path(__file__).resolve().parent
 MODEL_TIMEOUT_RETRIES = 5
 OUTPUT_LIMIT = 6500
-BASH_COMMAND_LIMIT = 3000
+BASH_COMMAND_LIMIT = 16000
 RETENTION_RULE = (
     "When compacting context or writing a checkpoint, preserve every goal, approval, and receipt exactly. "
     "Preserve the most recent tool results specified by keepMostRecentToolResults when a count is supplied. "
@@ -611,7 +611,21 @@ class Workspace:
             output.append(f"[Next start_line: {next_line}.{total}]")
         return "\n".join(output)
 
-    def apply_edit(self, path, old, new):
+    def apply_edit(self, path, old="", new=""):
+        if old is None:
+            old = ""
+        if new is None:
+            new = ""
+        if not new and isinstance(old, str) and "<parameter=new>" in old:
+            # Recover llama-server XML tool parser merge when <parameter=old></parameter> is empty.
+            old_part, new_part = old.split("<parameter=new>", 1)
+            if old_part.rstrip().endswith("</parameter>"):
+                old_part = old_part.rstrip()[:-len("</parameter>")]
+            if new_part.startswith("\n"):
+                new_part = new_part[1:]
+            if new_part.rstrip().endswith("</parameter>"):
+                new_part = new_part.rstrip()[:-len("</parameter>")]
+            old, new = old_part, new_part
         scope, target = self.attached_scope(path)
         if scope is not self:
             result = scope.apply_edit(target, old, new)
@@ -622,10 +636,14 @@ class Workspace:
             raise ValueError("Split edits into smaller changes.")
         before = None
         after = new.encode()
+        if not file.exists() and not old.strip():
+            old = ""
         if old == "":
             if file.exists():
                 raise ValueError("File already exists. Read the file and provide the old text.")
         else:
+            if not file.exists():
+                raise ValueError(f"File '{path}' does not exist yet. Omit old (or pass empty old) to create a new file.")
             if file.stat().st_size > 32 * 1024 * 1024:
                 raise ValueError("File exceeds the 32 MiB text edit limit.")
             before = file.read_bytes()
@@ -3440,8 +3458,9 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         path="string", start_line="integer", line_count="integer")
     if not planning and (not inspect_only or background_edit):
         add(ws.apply_edit, "Replace exact old text once in the workspace or an attached checkout. "
-            "A read from another checkout does not select it for edits. Empty old text creates a new file.",
+            "A read from another checkout does not select it for edits. Omit old (or pass empty old) to create a new file and any missing parent directories.",
             path="string", old="string", new="string")
+        registered["apply_edit"][1]["function"]["parameters"]["required"] = ["path", "new"]
     add(ws.diff, "Inspect the working-tree diff for one path.", path="string")
     if planning or background_edit:
         def git_root(project):
