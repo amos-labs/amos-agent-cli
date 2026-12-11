@@ -6899,32 +6899,49 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
         if session and not unfinished:
             session.pending = None
         if (not private and not unfinished and not open_step and not blocked_outcomes
-                and verification_attempted and probe_ok is True and not check_failure and ws.changed
-                and not getattr(args, "reviewed_edit", False)):
-            try:
-                final_patches = []
-                for edited_name in sorted(ws.changed)[:8]:
-                    try:
-                        final_patches.append(f"### {edited_name}\n{ws.diff(edited_name)[:3000]}")
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        final_patches.append(f"### {edited_name}\n(modified)")
-                trace_checks = [{"node": "independent_verification_probe", "status": "passed"}]
-                for chk_idx, chk_code in ws.results:
-                    if chk_code == 0:
-                        trace_checks.append({"node": f"check_{chk_idx}", "status": "passed"})
-                company_brain.export_harness_coding_trace(
-                    task=args.task,
-                    answer=answer,
-                    final_patch="\n\n".join(final_patches),
-                    provider=str(args.provider or ""),
-                    model=str(model or ""),
-                    checks=trace_checks,
-                    initial_failed_draft=initial_failed_draft,
-                    checker_critique=initial_checker_critique,
-                    checker_model=f"{args.provider}:{model}",
-                )
-            except Exception:
-                pass
+                and not check_failure and not getattr(args, "reviewed_edit", False)):
+            if ws.changed and verification_attempted and probe_ok is True:
+                try:
+                    final_patches = []
+                    for edited_name in sorted(ws.changed)[:8]:
+                        try:
+                            final_patches.append(f"### {edited_name}\n{ws.diff(edited_name)[:3000]}")
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            final_patches.append(f"### {edited_name}\n(modified)")
+                    trace_checks = [{"node": "independent_verification_probe", "status": "passed"}]
+                    for chk_idx, chk_code in ws.results:
+                        if chk_code == 0:
+                            trace_checks.append({"node": f"check_{chk_idx}", "status": "passed"})
+                    company_brain.export_harness_coding_trace(
+                        task=args.task,
+                        answer=answer,
+                        final_patch="\n\n".join(final_patches),
+                        provider=str(args.provider or ""),
+                        model=str(model or ""),
+                        checks=trace_checks,
+                        initial_failed_draft=initial_failed_draft,
+                        checker_critique=initial_checker_critique,
+                        checker_model=f"{args.provider}:{model}",
+                    )
+                except Exception:
+                    pass
+            elif not ws.changed and probe_ok is not False and outcome_records:
+                try:
+                    ops_checks = [
+                        {"node": str(name)[:120], "status": "passed"}
+                        for name, rec in sorted(outcome_records.items())
+                        if isinstance(rec, dict) and not rec.get("blocked")
+                    ]
+                    if ops_checks:
+                        company_brain.export_harness_platform_trace(
+                            task=args.task,
+                            answer=answer,
+                            provider=str(args.provider or ""),
+                            model=str(model or ""),
+                            checks=ops_checks,
+                        )
+                except Exception:
+                    pass
     if ws.changed and not (session and session.pending and report is None):
         terminal_status("\nEdited files: " + ", ".join(sorted(ws.changed)), "success", stream=sys.stderr)
     if not (session and session.pending and report is None):

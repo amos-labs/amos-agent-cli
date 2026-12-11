@@ -649,8 +649,47 @@ def export_harness_coding_trace(*, task, answer, final_patch="", provider="", mo
     )
 
 
+def export_harness_platform_trace(*, task, answer, provider="", model="",
+                                  checks=(), tenant_id="", episode_id="", path=None):
+    """Export a verified non-edit platform/business/MCP workflow turn from the CLI/Desktop harness."""
+    clean_task = scrub_training_text(task).strip()
+    clean_answer = scrub_training_text(answer).strip()
+    if not clean_task or not clean_answer:
+        return None
+    normalized_checks = [c for c in (checks or ()) if isinstance(c, dict) and c.get("status") in {"passed", "completed"}]
+    if not normalized_checks:
+        return None
+    resolved_tenant = str(tenant_id or "").strip() or resolve_active_tenant_id()
+    payload = {
+        "task_family": "amosd-platform-ops-verified",
+        "system": (
+            "You are AMOS, a governed company brain. Ground every recommendation in verified "
+            "evidence and respect approval boundaries."
+        ),
+        "user": clean_task[:8000],
+        "assistant": clean_answer[:12000],
+        "target_kind": "verified-synthesis",
+        "deidentified": True,
+    }
+    ep_id = episode_id or f"ops-{hashlib.sha256((clean_task + '|' + clean_answer[:256]).encode('utf-8')).hexdigest()[:16]}"
+    return export_organism_trace(
+        episode_id=ep_id,
+        tenant_id=resolved_tenant,
+        role="ops",
+        provider=str(provider or ""),
+        model=str(model or ""),
+        task=clean_task,
+        energy_spent=10,
+        verifier_outcome="passed",
+        checks=normalized_checks,
+        artifacts=[],
+        training_payload=payload,
+        path=path,
+    )
+
+
 def resolve_active_tenant_id(brain=None, *, state_dir=None):
-    """Resolve active company tenant_id from amos.json OAuth state, CompanyBrain, or continuity-link.json."""
+    """Resolve active company tenant_id from amos.json OAuth state, CompanyBrain SQLite, or continuity-link.json."""
     root = Path(state_dir) if state_dir is not None else state_directory()
     amos_path = root / "amos.json"
     if amos_path.is_file():
@@ -677,6 +716,21 @@ def resolve_active_tenant_id(brain=None, *, state_dir=None):
             if active:
                 return active
         except Exception:
+            pass
+    db_file = root / "amos_brain.sqlite3"
+    if db_file.is_file():
+        try:
+            conn = sqlite3.connect(str(db_file), timeout=5.0)
+            try:
+                row = conn.execute("SELECT value FROM active_state WHERE key = 'active_tenant_id'").fetchone()
+                if row and str(row[0] or "").strip():
+                    return str(row[0]).strip()
+                cached = conn.execute("SELECT tenant_id FROM company_caches ORDER BY issued_at DESC LIMIT 1").fetchone()
+                if cached and str(cached[0] or "").strip():
+                    return str(cached[0]).strip()
+            finally:
+                conn.close()
+        except sqlite3.Error:
             pass
     link_path = root / "continuity-link.json"
     if link_path.is_file():

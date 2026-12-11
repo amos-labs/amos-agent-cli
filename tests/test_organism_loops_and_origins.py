@@ -380,6 +380,44 @@ class OrganismLoopsAndOriginsTest(unittest.TestCase):
             self.assertTrue(len(ep["rationale"]) > 10)
             self.assertTrue(len(ep["receipt_hash"]) >= 12)
 
+    def test_resolve_active_tenant_id_reads_sqlite_without_brain_arg_and_platform_traces_scrub(self):
+        # Opaque OAuth token without embedded tenant_id in amos.json
+        (self.root / "amos.json").write_text(json.dumps({
+            "token": {"access_token": "amos_opaque_oauth_token_value"},
+            "saved_at": 9999999999.0,
+        }))
+        self.brain.store_company_cache(
+            tenant_id="67955888-1fb8-4b28-baa8-9d02eb36a0b2",
+            company_name="AMOS Labs",
+            user_id="u-1",
+            role="owner",
+            scopes=["*"],
+            snapshot={"ok": True},
+        )
+
+        # Calling resolve_active_tenant_id() with brain=None (as harness.py & jobs.py do) resolves active SQLite tenant
+        self.assertEqual(
+            company_brain.resolve_active_tenant_id(state_dir=self.root),
+            "67955888-1fb8-4b28-baa8-9d02eb36a0b2",
+        )
+
+        trace_file = self.root / "organism_traces.jsonl"
+        ops_rec = company_brain.export_harness_platform_trace(
+            task="Deploy marketplace for bob@example.com using Bearer super_secret_token_99999",
+            answer="Verified deployment rollout receipt sha256:77ccd503 across all services.",
+            provider="anthropic",
+            model="claude-opus-4-6",
+            checks=[{"node": "deploy_verified", "status": "passed"}],
+            path=trace_file,
+        )
+        self.assertIsNotNone(ops_rec)
+        self.assertEqual(ops_rec["tenant_id"], "67955888-1fb8-4b28-baa8-9d02eb36a0b2")
+        self.assertEqual(ops_rec["provider"], "anthropic")
+        self.assertEqual(ops_rec["training_payload"]["task_family"], "amosd-platform-ops-verified")
+        self.assertTrue(ops_rec["training_payload"]["deidentified"])
+        self.assertNotIn("super_secret_token_99999", ops_rec["training_payload"]["user"])
+        self.assertNotIn("bob@example.com", ops_rec["training_payload"]["user"])
+
 
 if __name__ == "__main__":
     unittest.main()
