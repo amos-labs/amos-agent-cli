@@ -1,6 +1,7 @@
 """Offline machine-CLI and real workflow regressions; no model/service calls."""
 import argparse
 import contextlib
+import copy
 import io
 import json
 import os
@@ -32,7 +33,8 @@ class CodingCliTest(unittest.TestCase):
         self.repo.mkdir()
         self.enterContext(patch.dict(os.environ, {
             "XDG_STATE_HOME": str(self.root / "state"),
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
         }))
         self.git("init", "-q")
         (self.repo / "example.py").write_text("VALUE = 1\n")
@@ -60,13 +62,13 @@ class CodingCliTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True)
 
-    def create(self, *, provider="amos-local", checks=(), share=False, effort=None, verification=None, max_turns=180, plan=False, planner_model=None, reviewer_model=None, model=None):
+    def create(self, *, provider="amos-local", checks=(), share=False, effort=None, verification=None, max_turns=180, plan=False, planner_model=None, reviewer_model=None, model=None, task="Change VALUE to 2."):
         def detached(directory, entry_point, *, resume=False):
             job = jobs.read_job(directory)
             self.assertIn("review_sync", job)
             jobs.save_job(directory, job, status="queued", resume=resume)
             return job
-        args = argparse.Namespace(repo=str(self.repo), provider=provider, task="Change VALUE to 2.",
+        args = argparse.Namespace(repo=str(self.repo), provider=provider, task=task,
                                   share_patch=share, check=list(checks), plan=plan, effort=effort, verification=verification,
                                   max_turns=max_turns, planner_model=planner_model, reviewer_model=reviewer_model, model=model)
         with patch.object(jobs, "launch", side_effect=detached):
@@ -142,6 +144,125 @@ class CodingCliTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(coding_cli.main(["show", job["id"]]), 0)
         self.assertEqual(json.loads(output.getvalue())["review_state"], "pending")
+
+    def test_help_documents_every_subcommand(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(SystemExit) as result:
+                coding_cli.main(["--help"])
+        self.assertEqual(result.exception.code, 0)
+        listed = output.getvalue()
+        for name, description in (
+            ("inbox", "List outstanding worker questions"),
+            ("decide", "Decide a local worker environment request"),
+            ("review-decision", "Resolve a shared decision"),
+            ("answer", "Read the worker question answer"),
+            ("start", "Create a detached coding job"),
+            ("show", "Show a coding job's bounded local review"),
+            ("retry", "Retry a finished coding job"),
+            ("cancel", "Cancel an active coding job"),
+            ("steer", "Deliver guidance"),
+            ("list", "List this account's coding jobs"),
+            ("wait", "Wait for a coding job"),
+            ("apply", "Apply a reviewed coding patch"),
+        ):
+            self.assertIn(name, listed)
+            self.assertIn(description, listed)
+
+    def test_list_filters_by_status_and_clamps_limit(self):
+        first, first_job = self.create(task="First task.")
+        second, second_job = self.create(task="Second task.")
+        jobs.save_job(first, first_job, status="partial", verdict="APPROVE", patch_sha256="a" * 64)
+        # A running job would be re-inspected (and reaped as interrupted) by
+        # list_jobs' inspect_job, so park it in a terminal status for a
+        # deterministic filter.
+        jobs.save_job(second, second_job, status="running")
+        with patch.object(jobs, "inspect_job", side_effect=lambda directory: jobs.read_job(directory)):
+            listed = coding_cli.list_jobs(argparse.Namespace(status="running", limit=20))["jobs"]
+            limited = coding_cli.list_jobs(argparse.Namespace(status=None, limit=0))
+            listing = coding_cli.list_jobs(argparse.Namespace(status="partial", limit=20))
+        self.assertEqual([item["id"] for item in listed], [second_job["id"]])
+        self.assertEqual(len(limited["jobs"]), 1, "Limit clamps to at least one job.")
+        self.assertEqual([item["id"] for item in listing["jobs"]], [first_job["id"]])
+        item = listing["jobs"][0]
+        self.assertEqual(item["verdict"], "APPROVE")
+        self.assertEqual(item["patch_sha256"], "a" * 64)
+        self.assertEqual((item["repo"], item["provider"], item["model"], item["title"]),
+                         (str(self.repo), "amos-local", "test-qwen", "First task."))
+        self.assertIn("updated", item)
+        with patch.object(jobs, "inspect_job", side_effect=lambda directory: jobs.read_job(directory)):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(coding_cli.main(["list", "--status", "running", "--limit", "1"]), 0)
+            listed = json.loads(output.getvalue())["jobs"]
+        self.assertEqual([item["id"] for item in listed], [second_job["id"]])
+        self.assertNotIn("verdict", listed[0])
+
+    def test_wait_waits_then_returns_the_bounded_review(self):
+        directory, job = self.create()
+        jobs.save_job(directory, job, status="partial")
+        with patch.object(jobs, "wait_job", return_value=jobs.inspect_job(directory)) as wait:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(coding_cli.main(["wait", job["id"], "--seconds", "3"]), 0)
+        wait.assert_called_once_with(str(directory), 3)
+        view = json.loads(output.getvalue())
+        self.assertEqual(view["id"], job["id"])
+        self.assertEqual(view["status"], "partial")
+        self.assertEqual(view["review_state"], "pending")
+        with self.assertRaisesRegex(ValueError, "0"):
+            jobs.wait_job(str(directory), 31)
+        # argparse choices reject out-of-range waits before any code runs; no
+        # wait_job call is possible, so just confirm the CLI exits non-zero.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                coding_cli.main(["wait", job["id"], "--seconds", "31"])
+
+    def test_apply_rejects_unapproved_patches_by_default(self):
+        directory, job = self.create()
+        (self.repo / "example.py").write_text("VALUE = 2\n")
+        patch = self.git("diff", "HEAD")
+        self.git("checkout", "HEAD", "--", "example.py")
+        (directory / "changes.patch").write_text(patch)
+        jobs.save_job(directory, job, status="completed", patch_sha256=jobs.patch_digest(patch.encode()))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(coding_cli.main(["apply", job["id"]]), 1)
+        self.assertIn("not approved", json.loads(errors.getvalue())["error"])
+        self.assertEqual(self.git("show", "HEAD:example.py").strip(), "VALUE = 1")
+
+    def test_apply_check_only_validates_without_touching_files(self):
+        directory, job = self.create()
+        (self.repo / "example.py").write_text("VALUE = 2\n")
+        patch = self.git("diff", "HEAD")
+        # git apply validates against the checked-out tree, so stage the patch
+        # and restore the fixture file before exercising --check-only.
+        self.git("add", "example.py")
+        self.git("checkout", "HEAD", "--", "example.py")
+        (directory / "changes.patch").write_text(patch)
+        jobs.save_job(directory, job, status="completed", verdict="APPROVE",
+                      patch_sha256=jobs.patch_digest(patch.encode()))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(coding_cli.main(["apply", job["id"], "--check-only"]), 0)
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt, {"id": job["id"], "repo": str(self.repo), "applied": False,
+                                   "check_only": True, "patch_sha256": job["patch_sha256"]})
+        self.assertEqual(self.git("show", "HEAD:example.py").strip(), "VALUE = 1")
+        (directory / "changes.patch").write_text("diff --git a/example.py b/example.py\n")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(coding_cli.main(["apply", job["id"], "--check-only", "--allow-unapproved"]), 1)
+        self.assertIn("patch_sha256", json.loads(errors.getvalue())["error"])
+
+    def test_apply_applies_approved_patch_cleanly(self):
+        directory, job = self.create()
+        (self.repo / "example.py").write_text("VALUE = 2\n")
+        patch = self.git("diff", "HEAD")
+        self.git("checkout", "HEAD", "--", "example.py")
+        (directory / "changes.patch").write_text(patch)
+        jobs.save_job(directory, job, status="completed", verdict="APPROVE",
+                      patch_sha256=jobs.patch_digest(patch.encode()))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(coding_cli.main(["apply", job["id"]]), 0)
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt, {"id": job["id"], "repo": str(self.repo), "applied": True,
+                                   "check_only": False, "patch_sha256": job["patch_sha256"]})
+        self.assertEqual((self.repo / "example.py").read_text(), "VALUE = 2\n")
 
     def test_sync_failure_cannot_prevent_local_job_creation(self):
         self.sync.maybe_start_sync = lambda: (_ for _ in ()).throw(ConnectionError("offline"))
