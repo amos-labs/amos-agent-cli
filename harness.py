@@ -5462,14 +5462,15 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                                     terminal_status("  • Retrying with a shorter tool history.", "info", stream=sys.stderr)
                                     reply, streamed = model_reply(cand_profile, cand_model, model_prompt, tools,
                                                                   label, thinking, **options)
-                        except (TimeoutError, URLError, HTTPStatusError) as error:
-                            if not model_timed_out(error) or retry == limit:
+                        except (TimeoutError, URLError, HTTPStatusError, ValueError) as error:
+                            is_stream_drop = isinstance(error, ValueError) and str(error) == "Model provider reported a streaming error."
+                            if not (model_timed_out(error) or is_stream_drop) or retry == limit:
                                 raise
                             delay = min(2 ** retry, 8)
                             event("model_timeout_retry", step=step, provider=cand_provider, model=cand_model,
                                   retry=retry + 1, limit=limit, delay_seconds=delay)
-                            terminal_status(f"  • {cand_provider}/{cand_model} timed out. Retrying the current "
-                                            f"model request in {delay}s ({retry + 1}/{limit}).",
+                            terminal_status(f"  • {cand_provider}/{cand_model} {'stream interrupted' if is_stream_drop else 'timed out'}. "
+                                            f"Retrying the current model request in {delay}s ({retry + 1}/{limit}).",
                                             "info", stream=sys.stderr)
                             with turn_input.interruptible_wait(can_steer=True):
                                 sleep(delay)
@@ -5483,7 +5484,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     nonlocal last_error
                     is_timeout = model_timed_out(error)
                     is_auth_missing = _is_auth_unavailable_error(error)
-                    is_retryable_http = isinstance(error, HTTPStatusError) and (error.retryable or error.status in {401, 403})
+                    is_stream_drop = isinstance(error, ValueError) and str(error) == "Model provider reported a streaming error."
+                    is_retryable_http = is_stream_drop or (isinstance(error, HTTPStatusError) and (error.retryable or error.status in {401, 403}))
                     is_offline_network = isinstance(error, URLError) and not is_timeout
                     if is_timeout and not fallback_on_timeout:
                         event("model_failed", step=step, reason="provider_timeout", error=type(error).__name__)

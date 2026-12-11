@@ -181,6 +181,53 @@ def local_review(directory):
     return result
 
 
+def list_jobs(args):
+    """Return a bounded JSON listing of this account's coding jobs, newest first."""
+    limit = max(1, min(200, args.limit))
+    items = []
+    for job in jobs.list_jobs(OWNER):
+        if not job.get("coding_cli"):
+            continue
+        if args.status is not None and job.get("status") != args.status:
+            continue
+        item = {key: job.get(key) for key in ("id", "title", "repo", "provider", "model", "status")}
+        if job.get("verdict") is not None:
+            item["verdict"] = job["verdict"]
+        if job.get("patch_sha256") is not None:
+            item["patch_sha256"] = job["patch_sha256"]
+        if job.get("updated") is not None:
+            item["updated"] = job["updated"]
+        items.append(item)
+        if len(items) >= limit:
+            break
+    return {"jobs": items}
+
+
+def apply_patch(directory, *, repo=None, check_only=False, allow_unapproved=False):
+    """Apply a job's reviewed patch to its repository, verifying the digest and verdict first."""
+    job = jobs.read_job(directory)
+    patch_path = Path(directory) / "changes.patch"
+    if not patch_path.is_file() or patch_path.is_symlink():
+        raise ValueError("This job has no local changes.patch to apply.")
+    digest = jobs.patch_digest(patch_path.read_bytes())
+    if digest != job.get("patch_sha256"):
+        raise ValueError("changes.patch no longer matches the recorded patch_sha256.")
+    if not allow_unapproved and job.get("verdict") != "APPROVE":
+        raise ValueError("This patch is not approved; pass --allow-unapproved to apply it anyway.")
+    target_repo = Path(repo).expanduser() if repo else Path(job["repo"])
+    if not target_repo.is_dir():
+        raise ValueError("--repo must be an existing directory.")
+    arguments = ["apply"] + (["--check"] if check_only else ["--3way"]) + ["--", str(patch_path)]
+    try:
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(target_repo), *arguments],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True)
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        raise ValueError(detail or "git apply failed.") from error
+    return {"id": job["id"], "repo": str(target_repo), "applied": not check_only,
+            "check_only": bool(check_only), "patch_sha256": job["patch_sha256"]}
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["sync"]:
@@ -198,7 +245,7 @@ def main(argv=None):
     answer = commands.add_parser("answer", help="Read the worker question answer from standard input.")
     for field in ("owner", "job", "question"):
         answer.add_argument("--" + field, required=True)
-    create = commands.add_parser("start")
+    create = commands.add_parser("start", help="Create a detached coding job from a task and repository.")
     create.add_argument("--repo", required=True)
     create.add_argument("--provider", choices=PROVIDERS, required=True)
     create.add_argument("--model", help="Coding model ID for the selected provider.")
@@ -217,11 +264,30 @@ def main(argv=None):
     create.add_argument("--check", action="append", default=[])
     create.add_argument("--bash", action=argparse.BooleanOptionalAction, default=True, help="Enable the worktree coding shell.")
     add_step_limit(create)
-    for name in ("show", "retry", "cancel", "steer"):
-        sub = commands.add_parser(name)
+    SHOW_HELP = {
+        "show": "Show a coding job's bounded local review including its saved patch.",
+        "retry": "Retry a finished coding job as a new job preserving its pinned base.",
+        "cancel": "Cancel an active coding job.",
+        "steer": "Deliver guidance to a coding job while it runs.",
+    }
+    for name, help_text in SHOW_HELP.items():
+        sub = commands.add_parser(name, help=help_text)
         sub.add_argument("id")
         if name == "steer":
             sub.add_argument("message")
+    listing = commands.add_parser("list", help="List this account's coding jobs, newest first.")
+    listing.add_argument("--status", help="Keep only jobs with this exact status.")
+    listing.add_argument("--limit", type=int, default=20, help="Maximum jobs to return (default 20, clamped 1-200).")
+    waiting = commands.add_parser("wait", help="Wait for a coding job to leave its active state, then review it.")
+    waiting.add_argument("id")
+    waiting.add_argument("--seconds", type=int, default=15, choices=range(0, 31),
+                         help="Maximum wait in 0-30 second steps (default 15).")
+    applying = commands.add_parser("apply", help="Apply a reviewed coding patch to its repository with git apply.")
+    applying.add_argument("id")
+    applying.add_argument("--repo", help="Apply against this checkout instead of the job's repository.")
+    applying.add_argument("--check-only", action="store_true", help="Run git apply --check without changing files.")
+    applying.add_argument("--allow-unapproved", action="store_true",
+                          help="Apply even when the job lacks an APPROVE verdict.")
     # Actual sync arguments belong to coding_sync's parser, dispatched above.
     commands.add_parser("sync", help="Connect and deliver saved reviews; use coding sync --help")
     args = parser.parse_args(argv)
@@ -241,6 +307,18 @@ def main(argv=None):
                 raise ValueError("Install the harness dependencies before starting a coding job: "
                                  "uv pip install --python .venv/bin/python -r requirements.txt")
             result = start(args)
+        elif args.command == "list":
+            result = list_jobs(args)
+        elif args.command == "wait":
+            directory = _directory(args.id)
+            jobs.wait_job(str(directory), args.seconds)
+            result = local_review(directory)
+            from coding_sync import review_state
+            result["review_state"] = review_state(directory, jobs.read_job(directory))
+        elif args.command == "apply":
+            directory = _directory(args.id)
+            result = apply_patch(directory, repo=args.repo, check_only=args.check_only,
+                                 allow_unapproved=args.allow_unapproved)
         else:
             directory = _directory(args.id)
             if args.command == "retry":
