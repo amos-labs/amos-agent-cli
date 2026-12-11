@@ -418,6 +418,82 @@ class OrganismLoopsAndOriginsTest(unittest.TestCase):
         self.assertNotIn("super_secret_token_99999", ops_rec["training_payload"]["user"])
         self.assertNotIn("bob@example.com", ops_rec["training_payload"]["user"])
 
+    def test_routed_frontier_reviewer_auto_applies_to_qwen_coding_jobs_and_respects_offline_mode(self):
+        import argparse
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import coding_cli
+        import harness
+        import model_router
+        from session import Session
+
+        repo = self.root / "routed-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "app.py").write_text("X = 1\n")
+        subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "init"],
+            check=True,
+        )
+
+        # Configure routing.json override: frontier Gemini 4 Neon reviews Qwen coding jobs
+        model_router.set_role_chain("reviewer", [
+            {"provider": "gemini", "model": "gemini-4-neon"},
+            {"provider": "amos-qwen", "model": "auto"},
+        ])
+
+        sync_stub = SimpleNamespace(
+            review_metadata=lambda share: {"enabled": False, "share_patch": share},
+            retry_metadata=lambda _, job: dict(job["review_sync"]),
+            maybe_start_sync=lambda: None,
+            review_state=lambda directory, job: "pending",
+            sync_command=lambda argv: 0,
+        )
+        args = argparse.Namespace(
+            repo=str(repo),
+            provider="amos-qwen",
+            model="auto",
+            task="Update X to 2.",
+            share_patch=False,
+            check=[],
+            plan=False,
+            effort=None,
+            verification=None,
+            max_turns=60,
+            planner_model=None,
+            reviewer_model=None,
+        )
+        with (
+            patch.dict("sys.modules", {"coding_sync": sync_stub}),
+            patch.object(jobs, "launch", side_effect=lambda d, ep, **kw: jobs.read_job(d)),
+        ):
+            receipt = coding_cli.start(args)
+            created = jobs.read_job(jobs.job_directory(receipt["id"]))
+            self.assertEqual(created["workflow_models"]["coding"], ["amos-qwen", "auto"])
+            self.assertEqual(created["workflow_models"]["reviewer"], ["gemini", "gemini-4-neon"])
+
+            # Offline mode falls back cleanly to self-hosted Qwen reviewer
+            model_router.set_offline_mode(True)
+            offline_receipt = coding_cli.start(args)
+            offline_job = jobs.read_job(jobs.job_directory(offline_receipt["id"]))
+            self.assertEqual(offline_job["workflow_models"]["reviewer"], ["amos-qwen", "auto"])
+            model_router.set_offline_mode(False)
+
+            # harness.queue_job (/edit & Desktop handoffs) also picks up routed frontier reviewer
+            config_path = harness.HERE / "providers.json"
+            config = model_router.load_providers_config(config_path)
+            session = Session(self.root / "desktop-session.json", load=False)
+            session.workspaces["coding"] = str(repo)
+            q_args = SimpleNamespace(
+                repo=repo, session="desktop-session", profiles=config_path,
+                max_turns=40, keep_awake=False, web=False, mcp=[], check=[], github=None,
+            )
+            queued = harness.queue_job(q_args, config, session, "coding", "Update X to 2.\n" + "Criteria. " * 200, edit=True)
+            self.assertEqual(queued["workflow_models"]["reviewer"], ["gemini", "gemini-4-neon"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

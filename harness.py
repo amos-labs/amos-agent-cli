@@ -1393,7 +1393,11 @@ def queue_job(args, config, session, agent, task, project="", *, edit=False, rev
         model = config["profiles"][provider]["model"]
         max_turns = getattr(args, "mission_turns", 180)
     workflow_models = {"coding": [provider, model], "reviewer": [provider, model]} if edit else None
-    if edit and not mission and (session.agent_models.get("reviewer") or config.get("agents", {}).get("reviewer", {}).get("provider")):
+    if edit and not mission and (
+        session.agent_models.get("reviewer")
+        or config.get("agents", {}).get("reviewer", {}).get("provider")
+        or (model_router.load_routing_overrides().get("roles") or {}).get("reviewer")
+    ):
         reviewer_provider, reviewer_model = agent_model(config, session, "reviewer")
         workflow_models["reviewer"] = [reviewer_provider, reviewer_model or config["profiles"][reviewer_provider].get("model")]
     if workflow:
@@ -5226,6 +5230,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     saved_repair = (checkpoint.get("organism_checker_repair") or {}) if checkpoint and resume else {}
     initial_failed_draft = str(saved_repair.get("initial_failed_draft") or "")
     initial_checker_critique = str(saved_repair.get("initial_checker_critique") or "")
+    last_verification_checker_model = str(saved_repair.get("checker_model") or f"{args.provider}:{model}")
     checked_revisions = {}
     # Keep checkout identity independently of the eight detailed excerpts kept for the model.
     verification_roots = set(checkpoint.get("verification_roots", ())) if checkpoint and resume else set()
@@ -5375,8 +5380,17 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
     def request_reply(profile, model, prompt, tools, label, thinking, *, step, **options):
         while True:
             try:
+                has_custom_reviewer = step == "verification" and bool(
+                    (session and session.agent_models.get("reviewer"))
+                    or (config.get("agents") or {}).get("reviewer", {}).get("provider")
+                    or (model_router.load_routing_overrides().get("roles") or {}).get("reviewer")
+                )
                 candidates = model_router.resolve_candidates(
-                    config, session, mode, private=private, primary_override=(args.provider, model)
+                    config,
+                    session,
+                    "reviewer" if has_custom_reviewer else mode,
+                    private=private,
+                    primary_override=None if has_custom_reviewer else (args.provider, model),
                 )
                 if not candidates:
                     candidates = [(args.provider, model)]
@@ -5386,7 +5400,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                 fallback_on_timeout = bool((config.get("routing") or {}).get("fallback_on_timeout", False))
 
                 def _try_candidate(cand_provider, cand_model, *, blocking_slot, has_more):
-                    nonlocal attempted
+                    nonlocal attempted, last_verification_checker_model
                     cand_profile = _candidate_profile(cand_provider, cand_model, profile, model)
                     if cand_profile is None:
                         return None, False, False
@@ -5442,6 +5456,8 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                                 sleep(delay)
                             continue
                         model_router.record_success(cand_provider, cand_model)
+                        if step == "verification":
+                            last_verification_checker_model = f"{cand_provider}:{cand_model}"
                         return reply, streamed, False
 
                 def _handle_candidate_error(cand_provider, cand_model, error, *, has_more, remaining_count, next_target):
@@ -5866,6 +5882,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                     checkpoint["organism_checker_repair"] = {
                         "initial_failed_draft": initial_failed_draft,
                         "initial_checker_critique": initial_checker_critique,
+                        "checker_model": last_verification_checker_model,
                     }
             messages.append({"role": "user", "content": checker_feedback})
             profile = repair_profile
@@ -6921,7 +6938,7 @@ def _run_task(args, config, history, session, resume, planning, event, report, b
                         checks=trace_checks,
                         initial_failed_draft=initial_failed_draft,
                         checker_critique=initial_checker_critique,
-                        checker_model=f"{args.provider}:{model}",
+                        checker_model=last_verification_checker_model,
                     )
                 except Exception:
                     pass

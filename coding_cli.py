@@ -73,6 +73,16 @@ def start(args):
     if effort and not (thinking_settings(profile, model).get("thinking_budgets") or thinking_settings(profile, model).get("native_reasoning_efforts")):
         raise ValueError("This provider has no configured effort levels.")
     workflow_models = {"coding": [args.provider, model], "reviewer": [args.provider, model]}
+    if not model_router.is_frontier_profile(args.provider, profile):
+        routed_reviewer = (model_router.load_routing_overrides().get("roles") or {}).get("reviewer")
+        if routed_reviewer and not model_router.effective_routing(config).get("offline_mode"):
+            for entry in routed_reviewer:
+                rev_provider = (entry.get("provider") or "").strip() if isinstance(entry, dict) else ""
+                rev_profile = config.get("profiles", {}).get(rev_provider)
+                rev_model = ((entry.get("model") if isinstance(entry, dict) else None) or (rev_profile or {}).get("model") or "").strip()
+                if rev_profile and rev_model and not model_router.is_circuit_open(rev_provider, rev_model):
+                    workflow_models["reviewer"] = [rev_provider, rev_model]
+                    break
     if getattr(args, "plan", False):
         workflow_models["planner"] = [args.provider, model]
     for role in ("planner", "reviewer"):
