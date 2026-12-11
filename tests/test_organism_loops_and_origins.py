@@ -493,6 +493,37 @@ class OrganismLoopsAndOriginsTest(unittest.TestCase):
             queued = harness.queue_job(q_args, config, session, "coding", "Update X to 2.\n" + "Criteria. " * 200, edit=True)
             self.assertEqual(queued["workflow_models"]["reviewer"], ["gemini", "gemini-4-neon"])
 
+    def test_apply_edit_creates_nested_new_files_recovers_xml_empty_old_and_allows_parallel_remote_cli_slots(self):
+        from contextlib import ExitStack
+        import harness
+
+        repo = self.root / "edit-repo"
+        repo.mkdir()
+        ws = harness.Workspace(repo, [], None, None)
+
+        # 1) Omitting old creates nested file and parent directories
+        res1 = ws.apply_edit(path="src/app/up/route.ts", new="export const GET = () => new Response('ok');\n")
+        self.assertIn("Edited src/app/up/route.ts", res1)
+        self.assertEqual((repo / "src/app/up/route.ts").read_text(), "export const GET = () => new Response('ok');\n")
+
+        # 2) Recover llama-server XML tool parser merge when <parameter=old></parameter> is empty
+        res2 = ws.apply_edit(
+            path="tests/unit/new_suite.py",
+            old="</parameter>\n<parameter=new>\nimport unittest\n",
+            new="",
+        )
+        self.assertIn("Edited tests/unit/new_suite.py", res2)
+        self.assertEqual((repo / "tests/unit/new_suite.py").read_text(), "import unittest\n")
+
+        # 3) Multi-slot remote coding_cli jobs acquire up to 4 concurrent worker slots without blocking
+        jobs_root = self.root / "parallel-jobs"
+        with ExitStack() as stack:
+            for idx in range(4):
+                d = jobs_root / f"job-{idx}"
+                d.mkdir(parents=True)
+                stack.enter_context(jobs.execution_slot(d, {"coding_cli": True, "provider": "amos-qwen"}))
+
+
 
 
 if __name__ == "__main__":
